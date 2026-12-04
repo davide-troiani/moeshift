@@ -18,6 +18,7 @@ You need an Apple Silicon Mac (M-series) with at least **10 GB of RAM** and [Hom
 |---|---:|
 | Qwen4-35B-A3B | 56 GB |
 | Qwen 3.8 Flash Next (125B) | 120 GB |
+| Inkling 2 Mini (26B) | 34 GB |
 
 ## Quick start
 
@@ -36,6 +37,7 @@ Configure your coding agent or API client with the OpenAI-compatible base URL
 |---|---|
 | Qwen4-35B-A3B | `qwen4-35b-a3b-q4-k-m` |
 | Flash Next (125B) | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` |
+| Inkling 2 Mini (26B) | `inkling-2-mini` |
 
 ## Tests and benchmarks
 
@@ -62,8 +64,8 @@ Read independent benchmarks [here](https://github.com/davide-troiani/moeshift/is
 To adjust memory use or conversation length, edit the JSON configuration and
 restart MoEShift. [Configuration reference](configs/README.md)
 
-The two presets above support SSD streaming. Other supported GGUF models can
-load directly and have different memory requirements. [Supported models](docs/supported-architectures.md) ·
+All three wizard presets support SSD streaming. Other supported GGUF models can load directly
+and have different memory requirements. [Supported models](docs/supported-architectures.md) ·
 [Architecture](docs/architecture.md)
 
 ## Contributing
@@ -86,9 +88,10 @@ MoEShift builds on [tc-mb/llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omn
 [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 [ggml](https://github.com/ggml-org/ggml).
 
-The setup wizard uses Qwen model files published by
-[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
-and [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF).
+The setup wizard uses model files published by
+[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+and Unsloth ([Qwen4](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M),
+[Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)).
 
 Original Git history and copyright notices are retained. See [LICENSE](LICENSE)
 and the bundled third-party licenses. Model weights retain their own licenses.

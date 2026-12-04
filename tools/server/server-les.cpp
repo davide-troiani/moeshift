@@ -185,7 +185,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if (streaming_experts && !llm_arch_supports_les(arch)) {
-            std::cerr << "moeshift: moe-experts requires a qwen4exp or qwen35moe GGUF model\n";
+            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe or inkling2_loop GGUF model\n";
             return 1;
         }
     }

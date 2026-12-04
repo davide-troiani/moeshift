@@ -44,15 +44,17 @@ class Preset:
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "moeshift.json"
+QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_M"
 FLASH = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"
 PRESETS = (
+    Preset("qwen4-35b-a3b-q4-k-m", "UD-Q4_K_M",
+           "unsloth/Qwen4-35B-A3B-GGUF", "qwen4exp",
+           ((f"UD-Q4_K_M/{QWEN4}-00001-of-00002.gguf", 23_664_328_800),
+            (f"UD-Q4_K_M/{QWEN4}-00002-of-00002.gguf", 11_520_258_240)), 20_703_084_544, 56),
     Preset("qwen-3.8-flash-next-rco-gsq-iq3-xxs", "IQ3_XXS",
            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "qwen4exp",
            ((f"IQ3_XXS/{FLASH}-00001-of-00002.gguf", 47_039_860_096),
             (f"IQ3_XXS/{FLASH}-00002-of-00002.gguf", 28_800_138_432)), 42_912_972_800, 120),
-    Preset("qwen-3.6-35b-a3b-q6-xl", "UD-Q6_K_XL",
-           "unsloth/Qwen3.6-35B-A3B-GGUF", "qwen35moe",
-           (("Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", 31_843_777_504),), 29_154_607_104, 61),
 )
 
 

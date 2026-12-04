@@ -6,26 +6,18 @@ On Apple Silicon, MoEShift keeps the full model on your SSD and reads the
 parts it needs as it works. That leaves more memory for the editor, browser and
 other apps you use alongside your local assistant.
 
-On a **MacBook Pro with an M5 Pro and 24 GB of memory**, Qwen 3.8 Flash Next
-(125B) generated **about 15 tokens per second on a short prompt and 13 on a long
-prompt**. MoEShift’s reported peak memory use was **about 8.5 GB**, with Safari,
-Teams and IntelliJ open.
-
 Use MoEShift with OpenCode or another OpenAI-compatible client.
 
 ![Qwen 3.8 Flash Next answering in OpenCode on a Mac running MoEShift](assets/moeshift-opencode-demo.gif)
 
 ## Requirements
 
-You need an Apple Silicon Mac with at least **10 GB of RAM**, a fast SSD and
-[Homebrew](https://brew.sh/). The benchmarks below used Macs with 24 GB and 32 GB of memory.
+You need an Apple Silicon Mac (M-series) with at least **10 GB of RAM** and [Homebrew](https://brew.sh/).
 
 | Model in the setup wizard | Free SSD space needed |
 |---|---:|
+| Qwen4-35B-A3B | 56 GB |
 | Qwen 3.8 Flash Next (125B) | 120 GB |
-| Qwen3.6-35B-A3B (35B) | 61 GB |
-
-Disk space includes both the downloaded model and the files MoEShift prepares for streaming.
 
 ## Quick start
 
@@ -42,55 +34,36 @@ Configure your coding agent or API client with the OpenAI-compatible base URL
 
 | Model | Model ID |
 |---|---|
+| Qwen4-35B-A3B | `qwen4-35b-a3b-q4-k-m` |
 | Flash Next (125B) | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` |
-| Qwen3.6 (35B) | `qwen-3.6-35b-a3b-q6-xl` |
 
-## Tested models and benchmarks
+## Tests and benchmarks
 
-### Qwen 3.8 Flash Next on M5 Pro
+### Qwen4-35B-A3B on M4 Pro
 
-The 125B model (GSQ-RCO IQ3_XXS) ran on a MacBook Pro with 24 GB of unified
-memory, using the internal SSD and default MoEShift settings. The Mac was
-plugged in, with the user's usual apps open.
+The UD-Q4_K_M model ran on a Mac mini with 24 GB of unified memory, using SSD
+streaming, 256 prefill slots and MTP disabled.
 
 | Measurement | Short prompt | Long prompt |
 |---|---:|---:|
-| Input tokens | 72 | 6,060 |
-| Prompt processing | - | 374.15 tok/s |
-| Text generation | **14.69 tok/s** | **13.14 tok/s** |
-| Wall time for a 512-token reply | 36.71 s | 55.13 s |
+| Input tokens | 83 | 6,071 |
+| Total RAM occupied | **5.3GB** | **5.5GB** |
+| Prompt processing | - | **339.63 tok/s** |
+| Text generation | **20.00 tok/s** | **19.08 tok/s** |
+| Wall time for a 512-token reply | 27.35 s | 47.65 s |
 
 Each column shows the median of three runs after one warmup, with prompt caching
-disabled. Peak process memory was measured separately at approximately **8.5 GB**.
-[Source and test conditions](https://github.com/davide-troiani/moeshift/issues/4)
+disabled. [Benchmark protocol](benchmarks/README.md)
 
-### Qwen3.6-35B-A3B on M5
-
-The 35B model (UD-Q6_K_XL) ran on a MacBook Pro with an M5 chip and 32 GB of
-unified memory, using the internal SSD and default MoEShift settings. The Mac
-was plugged in, with a code editor open and a video playing in the background.
-
-| Measurement | Short prompt | Long prompt |
-|---|---:|---:|
-| Input tokens | 72 | 6,060 |
-| Prompt processing | - | 473.75 tok/s |
-| Text generation | **16.07 tok/s** | **14.94 tok/s** |
-| Wall time for a 512-token reply | 33.64 s | 47.09 s |
-
-Each column shows the median of three runs after one warmup. Combined resident
-memory (RSS) for the router and worker peaked at approximately **7.7 GB**.
-System swap stayed at **0 MB** throughout the run.
-[Source and test conditions](https://github.com/davide-troiani/moeshift/issues/7)
-
-[Browse community benchmarks](https://github.com/davide-troiani/moeshift/issues?q=is%3Aissue%20in%3Atitle%20benchmark)
+Read independent benchmarks [here](https://github.com/davide-troiani/moeshift/issues).
 
 ## Configuration
 
 To adjust memory use or conversation length, edit the JSON configuration and
 restart MoEShift. [Configuration reference](configs/README.md)
 
-The two presets above support SSD streaming. Other GGUF models load directly
-and have different memory requirements. [Supported models](docs/supported-architectures.md) ·
+The two presets above support SSD streaming. Other supported GGUF models can
+load directly and have different memory requirements. [Supported models](docs/supported-architectures.md) ·
 [Architecture](docs/architecture.md)
 
 ## Contributing
@@ -114,8 +87,8 @@ MoEShift builds on [tc-mb/llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omn
 [ggml](https://github.com/ggml-org/ggml).
 
 The setup wizard uses Qwen model files published by
-[ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
-and [Unsloth](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF).
+[Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M)
+and [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF).
 
 Original Git history and copyright notices are retained. See [LICENSE](LICENSE)
 and the bundled third-party licenses. Model weights retain their own licenses.

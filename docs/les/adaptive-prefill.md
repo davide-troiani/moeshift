@@ -11,21 +11,20 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | Setting | Default | Effect |
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
-| `args.moe-prefill-bank` | `512` / `256` | Shared expert slots used during prefill. A larger bank can reduce SSD reads, using more memory. |
+| `args.moe-prefill-bank` | `256` / `512` | Shared expert slots for Qwen4 / Flash Next. A larger bank can reduce SSD reads, using more memory. |
 | `args.moe-decode-bank` | `0` | Shared expert slots retained during decode; must be smaller than the prefill bank. Per-layer decode windows remain allocated separately. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
-Both shipped model configurations use window 12, prefetch depth 3 and 24 protected
-slots; see [protected decode cache](protected-decode-cache.md).
+The presets use window 12 and prefetch depth 3. See
+[protected decode cache](protected-decode-cache.md) for per-model slot counts.
 
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
 limit. Context checkpoints can split it further. The shared bank is reused across
-layers: 512 slots cover Flash Next's 512 experts;
-256 cover Qwen3.6's 256 experts.
+layers. Qwen4's 256 slots and Flash Next's 512 cover their full expert counts.
 
 Before switching phases, the runtime synchronizes GPU work and drains expert
 readers. It invalidates cached mappings and sets the active Metal buffer ranges

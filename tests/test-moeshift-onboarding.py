@@ -79,7 +79,7 @@ class OnboardingTest(unittest.TestCase):
     def fixture(self, index):
         preset = setup.PRESETS[index]
         split = len(preset.files) == 2
-        base = setup.FLASH if split else Path(preset.files[0][0]).stem
+        base = Path(preset.files[0][0]).stem.removesuffix("-00001-of-00002")
         writer = GGUFWriter(self.source / f"{base}.gguf", preset.arch, split_max_tensors=1 if split else 0)
         writer.add_uint32(preset.arch + ".expert_count", 2)
         writer.add_uint32(preset.arch + ".expert_used_count", 1)
@@ -106,7 +106,10 @@ class OnboardingTest(unittest.TestCase):
         self.mock("onboarding.download", side_effect=AssertionError("offline"))
         with patch("onboarding.choose", return_value=0), patch("builtins.input", side_effect=[shlex.quote(str(first)), str(moved)]):
             self.assertTrue(setup.wizard(self.config, False))
-        args = json.loads(self.config.read_text())["models"][preset.alias]["args"]
+        models = json.loads(self.config.read_text())["models"]
+        self.assertEqual(list(models), ["qwen4-35b-a3b-q4-k-m"])
+        args = models[preset.alias]["args"]
+        self.assertEqual(args["moe-prefill-bank"], 256)
         self.assertTrue(Path(args["model"]).samefile(first))
         self.assertTrue(Path(args["model"]).with_name(second.name).samefile(moved))
         self.assertIn("Still needed: " + second.name, self.log.getvalue())
@@ -128,24 +131,25 @@ class OnboardingTest(unittest.TestCase):
             setup.prepare(preset, first, self.home)
 
     def test_complete_managed_qwen_skips_source_and_download(self):
-        preset = self.fixture(1)
+        preset = self.fixture(0)
         managed = self.home / ".moeshift/models" / preset.alias
         managed.mkdir(parents=True)
-        name = preset.files[0][0]
-        shutil.copyfile(self.source / name, managed / name)
+        for remote, _ in preset.files:
+            name = Path(remote).name
+            shutil.copyfile(self.source / name, managed / name)
         self.mock("onboarding.can_resolve", return_value=True)
         self.mock("onboarding.download", side_effect=AssertionError("unnecessary download"))
-        with patch("onboarding.choose", return_value=1):
+        with patch("onboarding.choose", return_value=0):
             self.assertTrue(setup.wizard(self.config, False))
         config = json.loads(self.config.read_text())
         self.assertEqual(list(config["models"]), [preset.alias])
         args = config["models"][preset.alias]["args"]
-        self.assertEqual(args["model"], str(managed / name))
+        self.assertEqual(args["model"], str(managed / Path(preset.files[0][0]).name))
         self.assertEqual(args["moe-experts"], str(managed / "experts"))
 
     def test_wrong_preset_and_space(self):
         preset = self.fixture(1)
-        path = self.source / preset.files[0][0]
+        path = self.source / Path(preset.files[0][0]).name
         with self.assertRaisesRegex(ValueError, "architecture"):
             setup.validate_shard(path, replace(preset, arch="wrong"), 0)
         with patch("shutil.disk_usage", return_value=shutil._ntuple_diskusage(10, 8, 2)):
@@ -213,16 +217,20 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
         preset = self.fixture(1)
         dest = self.home / "library"
         dest.mkdir()
-        payload = next(self.source.glob("*.gguf")).read_bytes()
-        response = BytesIO(payload)
-        response.status = 200
+        responses = []
+        for remote, _ in preset.files:
+            response = BytesIO((self.source / Path(remote).name).read_bytes())
+            response.status = 200
+            responses.append(response)
         with patch("shutil.which", return_value=None), patch("onboarding.choose", side_effect=[0, 0]), \
              patch("subprocess.run", side_effect=[None, setup.subprocess.CalledProcessError(1, "pip")]) as run, \
-             patch("onboarding.urlopen", return_value=response):
+             patch("onboarding.urlopen", side_effect=responses):
             setup.download(preset, dest)
         temporary = Path(run.call_args_list[0].args[0][-1])
         self.assertFalse(temporary.exists())
-        self.assertEqual((dest / preset.files[0][0]).read_bytes(), payload)
+        for remote, _ in preset.files:
+            name = Path(remote).name
+            self.assertEqual((dest / name).read_bytes(), (self.source / name).read_bytes())
 
     def test_interrupted_transfer_keeps_partial(self):
         target = self.home / "model.gguf"

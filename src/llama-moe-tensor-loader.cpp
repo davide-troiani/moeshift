@@ -23,7 +23,9 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
         LLM_TENSOR_FFN_UP_EXPS,      LLM_TENSOR_FFN_DOWN_EXPS,
     };
     // family -> (bytes_per_expert -> 层号升序)
-    for (int il = 0; il < (int) model.hparams.n_layer; ++il) {
+    const uint32_t n_layers = model.hparams.n_layer -
+            (model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.nextn_predict_layers : 0);
+    for (int il = 0; il < (int) n_layers; ++il) {
         for (int fi = 0; fi < 4; ++fi) {
             const auto * e = model.moe_experts_entry(tn(fam_ids[fi], "weight", il).str().c_str());
             if (e) {
@@ -78,6 +80,11 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
 ggml_tensor * llama_moe_tensor_loader::create(const LLM_TN_IMPL & tensor_name,
                                     const std::initializer_list<int64_t> & dims,
                                     int flags) {
+        if (model.arch == LLM_ARCH_QWEN4EXP &&
+            tensor_name.bid >= int(model.hparams.n_layer - model.hparams.nextn_predict_layers)) {
+            // The draft context uses its own resident expert weights.
+            return model.create_tensor(tensor_name, dims, flags);
+        }
         // 专家张量的内容来自 experts（运行时 preadv 写入），跟模型文件无关：
         //  - 必须避开 mmap 的文件映射包装（否则启用 mmap 时落进只读映射，写不进去）
         //  - gguf 里也可能根本没有它（用 strip_experts.py 剥离过），此时按 manifest 合成

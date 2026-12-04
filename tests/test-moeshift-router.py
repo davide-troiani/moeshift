@@ -176,15 +176,20 @@ class RouterTest(RouterFixture):
             self.assertNotEqual(result.returncode, 0)
 
     def test_worker_rejects_speculative_options(self):
-        for option in ("--spec-type", "--model-draft", "--parallel"):
+        for option in ("--model-draft", "--parallel"):
             result = subprocess.run([BINARY, "--worker", option, "none"],
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 1)
             self.assertIn(b"Unsupported worker option", result.stderr)
+        result = subprocess.run([BINARY, "--worker", "--spec-type", "draft-simple"],
+                                capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"spec-type must be none or draft-mtp", result.stderr)
 
     def test_cli_overrides(self):
         self.stop()
         del self.config["models"]["b"]
+        self.config["models"]["a"]["args"]["spec-type"] = "draft-mtp"
         self.path.write_text(json.dumps(self.config))
         self.proc = subprocess.Popen(
             [BINARY, "--config", str(self.path), "--ctx-size", "8192", "--timeout", "1200",
@@ -201,6 +206,7 @@ class RouterTest(RouterFixture):
             time.sleep(0.05)
         response = self.infer("a")
         self.assertEqual(response["args"]["--ctx-size"], "8192")
+        self.assertEqual(response["args"]["--spec-type"], "draft-mtp")
         self.assertEqual(response["args"]["--timeout"], "1200")
         self.assertEqual(response["env"]["LLAMA_MOE_PROTECTED_SLOTS"], "23")
 
@@ -217,6 +223,7 @@ class RouterTest(RouterFixture):
         self.assertNotIn("LLAMA_ARG_THREADS", a["env"])
         self.assertNotIn("LLAMA_MOE_PROTECTED_POLICY", a["env"])
         self.assertNotIn("--parallel", a["args"])
+        self.assertNotIn("--spec-type", a["args"])
         self.assertIs(a["args"]["--no-mmap"], True)
         self.assertEqual(a["args"]["--ctx-size"], "2048")
         b = self.infer("b", "/v1/completions")

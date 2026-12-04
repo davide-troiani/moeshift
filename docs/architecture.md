@@ -14,14 +14,14 @@ and verification status. The table below describes the two architectures optimiz
 for SSD streaming. Other GGUF models use the standard inference path in the same
 localhost server.
 
-| GGUF architecture | Tested model | Model-specific graph |
+| GGUF architecture | Models | Model-specific graph |
 |---|---|---|
-| `qwen4exp` | Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
-| `qwen35moe` | Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
+| `qwen4exp` | Qwen4-35B-A3B, Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
+| `qwen35moe` | Legacy Qwen profiles | Hybrid attention with standard residual connections and RMS normalization |
 
 Both share expert loading, mixed-quantization prefill banks, adaptive phase
 changes, protected decode caching and Metal resident/missing execution.
-Appended Qwen3.6 MTP blocks are excluded from main-model expert scheduling.
+Qwen4 skips its appended prediction block by default.
 Tested quantizations and measurements are listed in the [README](../README.md#tested-models-and-benchmarks);
 other models using these architecture names have not been validated.
 
@@ -194,11 +194,9 @@ Prefill processes prompt microbatches using a shared expert bank. Decode uses
 smaller per-layer expert windows so that repeated token generation does not
 require retaining the full prefill bank.
 
-The model configurations use 512 prefill slots for Flash Next or 256 for Qwen3.6, a zero-slot retained shared
-decode bank, and a separate per-layer decode allocation of **39 slots**:
-12 decode slots plus 3 prefetch slots form the 15-slot recent group, with
-24 additional protected slots. A slot holds the packed tensors for one expert;
-byte sizes can vary by layer and quantization.
+Qwen4 uses 256 prefill slots and Flash Next uses 512. Decode retains zero
+shared slots and uses 15 recent slots per layer plus 6 protected slots for
+Qwen4 or 24 for Flash Next. A slot holds the packed tensors for one expert.
 
 ### Demand-LRFU policy
 

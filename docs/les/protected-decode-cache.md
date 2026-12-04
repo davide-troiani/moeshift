@@ -10,7 +10,7 @@ Configure it inside the model configuration's `env` object in
   "LLAMA_MOE_DECODE_WINDOW": 12,
   "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
   "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 3,
-  "LLAMA_MOE_PROTECTED_SLOTS": 24
+  "LLAMA_MOE_PROTECTED_SLOTS": 6
 }
 ```
 
@@ -22,9 +22,8 @@ protected tier. The CLI override is `--moe-protected-slots N`.
 ## Slot ownership
 
 Each enabled layer has **15 recent slots** (12 decode + 3 prefetch) and
-**24 protected slots** by default: 39 physical slots in total. Recent and
-protected are logical groups; promotion and demotion change metadata without
-moving expert weights or tensor addresses.
+**6 protected slots** for Qwen4 or **24** for Flash Next. Promotion and demotion
+change slot metadata without moving expert weights or tensor addresses.
 
 - A recent hit updates recency.
 - A protected hit promotes the expert to recent, demoting the oldest eligible
@@ -60,17 +59,16 @@ weights or precision. The half-life is not a measured optimum for every workload
 ## Capacity and memory
 
 The protected-slot limit is `min(prefill bank, expert count, 1024) - 15`.
-With the shipped prefill banks, valid values are 0–497 for Flash Next and
-0–241 for Qwen3.6. Invalid capacities are rejected.
+With the shipped prefill banks, valid values are 0–241 for Qwen4 and
+0–497 for Flash Next.
 
 | Tested quantization | Expert layers | Extra memory per protected slot across layers |
 |---|---:|---:|
+| Qwen4-35B-A3B UD-Q4_K_M | 40 | 78.7087 MB |
 | Flash Next GSQ-RCO IQ3_XXS | 48 | 83.8144 MB |
-| Qwen3.6 UD Q6_K XL | 40 | 113.8852 MB |
 
-These are expert tensor bytes (decimal), not total process memory. Each model configuration
-ships with 24 protected slots. Larger caches can reduce reads but use more RAM;
-measure decode speed and memory pressure before retaining an increase.
+The table counts expert tensor bytes in decimal MB. Larger caches can reduce
+reads and use more RAM.
 
 Set `env.LLAMA_MOE_QUIET` to `0` to see `protected-cache` diagnostics.
 The reported recent/protected counts and expert bytes describe the active cache.

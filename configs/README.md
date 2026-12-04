@@ -4,8 +4,8 @@ The [standard template](moeshift.json) includes both tested model configurations
 
 | Model ID and alias | Prefill slots | Protected slots per layer |
 |---|---:|---:|
+| `qwen4-35b-a3b-q4-k-m` | 256 | 6 |
 | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` | 512 | 24 |
-| `qwen-3.6-35b-a3b-q6-xl` | 256 | 24 |
 
 ## Ordinary GGUF models
 
@@ -49,17 +49,17 @@ manually. The following preparation steps apply only to SSD model configurations
 
    | Tested model | GGUF downloads |
    |---|---|
+   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_M | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf?download=true) |
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf?download=true) |
-   | unsloth/Qwen3.6-35B-A3B-GGUF · UD-Q6_K_XL | [Single GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf?download=true) |
 
 2. Prepare and verify the experts. For a Homebrew install, the example below
-   assumes the Qwen3.6 GGUF is in Downloads. Adjust `MODEL` for your file
+   assumes the Qwen4 GGUF shards are in Downloads. Adjust `MODEL` for your file
    (use the first shard for a split model) and choose a new or empty `EXPERTS`
    directory. Keep both the GGUF and the prepared files.
 
    ```sh
-   MODEL="$HOME/Downloads/Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf"
-   EXPERTS="$HOME/.moeshift/models/qwen-3.6-35b-a3b-q6-xl/experts"
+   MODEL="$HOME/Downloads/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+   EXPERTS="$HOME/.moeshift/models/qwen4-35b-a3b-q4-k-m/experts"
    PREFIX="$(brew --prefix moeshift)"
    TOOL="$PREFIX/share/moeshift/tools/moe/experts.py"
    "$PREFIX/libexec/bin/python" "$TOOL" extract --model "$MODEL" --out-dir "$EXPERTS"
@@ -90,8 +90,8 @@ Model file paths resolve relative to the configuration file.
 
 Command-line settings apply to every configured model. The JSON configuration is the
 single source of runtime tuning: shell variables starting with `LLAMA_`, `GGML_`,
-`LES_` and `MB_` are not inherited by inference workers. Parallelism is fixed to
-1; external hosts and speculative-decoding options are rejected.
+`LES_` and `MB_` are not inherited by inference workers. The server runs on
+localhost and handles one inference request at a time.
 
 Set `"timeout": 1200` at the JSON root to allow up to 20 minutes of HTTP
 read/write inactivity. `--timeout 1200` overrides this value. This is not a total
@@ -102,8 +102,8 @@ before the first SSE chunk (including prompt processing) and during later pauses
 without data. A stream that keeps sending data can run longer than the timeout. Clients may have shorter timeouts
 of their own. The separate model-loading deadline remains 600 seconds.
 
-Both shipped LRFU model configurations use a 12-slot decode window, prediction depth 3 and
-24 protected slots per layer. Positive protected slots require that combination
+Both shipped profiles use a 12-slot decode window and prediction depth 3.
+Positive protected slots require that combination
 and enabled prefetch. The policy scores actual router demand with a 32-step
 half-life; it does not change routing top-k, expert weights or precision.
 
@@ -114,14 +114,14 @@ half-life; it does not change routing top-k, expert weights or precision.
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest (optional, Qwen SSD model configurations only) |
 | `args.alias` | Model ID; must equal its key under `models` |
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
-| `args.threads` | `10` CPU threads |
+| `args.threads` | `8` CPU threads for Qwen4, `10` for Flash Next |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
-| `args.moe-prefill-bank`, `args.moe-decode-bank` | `512` / `256` shared expert slots during prefill (Flash Next / Qwen3.6); larger banks use more RAM; `0` shared slots retained during decode |
+| `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` shared prefill slots for Qwen4, `512` for Flash Next. Larger banks use more RAM. Decode retains `0` shared slots. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `true`; explicit reads for Qwen weights |
-| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer; combined with 3 prefetch slots and 24 protected slots, the default total is 39 |
-| `env.LLAMA_MOE_PROTECTED_SLOTS` | `24` additional protected slots; larger values use more RAM and can reduce SSD reads; `0` disables the protected tier |
+| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer, plus 3 prefetch slots and the protected slots below |
+| `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` for Qwen4, `24` for Flash Next. Larger values use more RAM and can reduce SSD reads. `0` disables the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Predict `3` experts, read `2` |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |

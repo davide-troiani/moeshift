@@ -11,14 +11,16 @@ or performance of a trained model.
 
 ## Models optimized for SSD streaming
 
-These two architectures can read prepared experts from SSD to reduce memory
-use. Follow the [setup instructions](../configs/README.md#manual-setup).
-They can also load directly from GGUF, which may require much more memory.
+MoEShift can stream prepared experts from SSD for `qwen4exp` and `qwen35moe`.
+Follow the [setup instructions](../configs/README.md#manual-setup).
+Both architectures can also load directly from GGUF, which may require much more memory.
 
 | Model / architecture | Tested quantization | Verification |
 |---|---|---|
+| Qwen4-35B-A3B — `qwen4exp` | UD-Q4_K_M | Short and long prompts tested with SSD streaming |
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
-| Qwen3.6-35B-A3B — `qwen35moe` | UD Q6_K XL | Q6_K XL inference tested; cache and expert-operation tests pass; latest model regression comparison pending |
+
+Qwen3.6-35B-A3B is available through manual configuration.
 
 See the [model benchmarks](../README.md#tested-models-and-benchmarks) for measured
 speed and memory use. Other models sharing these identifiers are not covered

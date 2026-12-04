@@ -1849,6 +1849,14 @@ struct llama_model_qwen4exp : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llama_model & model, const llm_graph_params & params);
     protected:
+        struct no_build {};
+        graph(const llama_model & model, const llm_graph_params & params, no_build)
+            : llm_build_delta_net_base(params), model(model) {}
+
+        std::pair<ggml_tensor *, ggml_tensor *> build_projection_pair(
+            ggml_tensor * a, ggml_tensor * b, ggml_tensor * x, int64_t n_second,
+            ggml_tensor * a_scale = nullptr, ggml_tensor * b_scale = nullptr);
+
         // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
         ggml_tensor * build_hc_mix(
                     ggml_tensor * x,
@@ -1935,6 +1943,10 @@ struct llama_model_qwen4exp : public llama_model_base {
                             int   il);
 
         const llama_model & model;
+    };
+
+    struct graph_mtp : public graph {
+        graph_mtp(const llama_model & model, const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

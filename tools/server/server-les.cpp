@@ -129,6 +129,7 @@ int main(int argc, char ** argv) {
     ++argv;
     worker_parent_guard parent_guard;
 
+    bool use_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string option(argv[i]);
         if (option.size() <= 2 || option.substr(0, 2) != "--" ||
@@ -139,6 +140,14 @@ int main(int argc, char ** argv) {
         if (option != "--no-mmap" && ++i == argc) {
             std::cerr << "moeshift: Missing worker option value\n";
             return 1;
+        }
+        if (option == "--spec-type") {
+            const std::string value(argv[i]);
+            if (!moeshift_valid_spec_type(value)) {
+                std::cerr << "moeshift: spec-type must be none or draft-mtp\n";
+                return 1;
+            }
+            use_mtp = value == "draft-mtp";
         }
     }
 
@@ -157,20 +166,30 @@ int main(int argc, char ** argv) {
     setenv("LLAMA_MOE_F_NOCACHE", "0", 1);
 
     params.speculative = {};
+    if (use_mtp) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+    }
     const bool streaming_experts = !params.moe_experts.empty();
 #ifdef LLAMA_LES_METAL_KEEPALIVE
     std::unique_ptr<gpu_keepalive> keepalive;
 #endif
-    if (streaming_experts) {
+    if (streaming_experts || use_mtp) {
         // Check metadata before applying architecture-specific runtime settings.
         std::unique_ptr<gguf_context, decltype(&gguf_free)> metadata(
             gguf_init_from_file(params.model.path.c_str(), {true, nullptr}), gguf_free);
         const auto key = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
-        if (key < 0 || gguf_get_kv_type(metadata.get(), key) != GGUF_TYPE_STRING ||
-                !llm_arch_supports_les(llm_arch_from_string(gguf_get_val_str(metadata.get(), key)))) {
+        const auto arch = key >= 0 && gguf_get_kv_type(metadata.get(), key) == GGUF_TYPE_STRING
+            ? llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) : LLM_ARCH_UNKNOWN;
+        if (use_mtp && arch != LLM_ARCH_QWEN4EXP) {
+            std::cerr << "moeshift: spec-type draft-mtp requires a qwen4exp GGUF model\n";
+            return 1;
+        }
+        if (streaming_experts && !llm_arch_supports_les(arch)) {
             std::cerr << "moeshift: moe-experts requires a qwen4exp or qwen35moe GGUF model\n";
             return 1;
         }
+    }
+    if (streaming_experts) {
 #ifndef LLAMA_LES_METAL_KEEPALIVE
         std::cerr << "moeshift: expert streaming requires a build with Metal\n";
         return 1;

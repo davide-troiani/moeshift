@@ -254,6 +254,9 @@ void validate_config(const json & config, const std::filesystem::path & base, st
                 scalar(arg.value());
             }
         }
+        if (args.contains("spec-type")) {
+            require(moeshift_valid_spec_type(scalar(args.at("spec-type"))), "spec-type must be none or draft-mtp");
+        }
         for (const auto & value : env.items()) { scalar(value.value()); }
         if (env.contains("LLAMA_MOE_PROTECTED_SLOTS") && scalar(env.at("LLAMA_MOE_PROTECTED_SLOTS")) != "0") {
             require(env.contains("LLAMA_MOE_DECODE_WINDOW") && scalar(env.at("LLAMA_MOE_DECODE_WINDOW")) == "12" &&

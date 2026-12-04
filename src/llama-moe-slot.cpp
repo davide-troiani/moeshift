@@ -710,7 +710,7 @@ install_timing start_demand(
             auto & state = layers[il];
             const auto & layer = model.layers[il];
             // Appended prediction blocks are not executed by the main model.
-            if (model.arch == LLM_ARCH_QWEN35MOE &&
+            if ((model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) &&
                 il >= model.hparams.n_layer - model.hparams.nextn_predict_layers) {
                 continue;
             }

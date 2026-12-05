@@ -1689,6 +1689,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    // Apply optional co-activation expert permutation to router rows (exact mathematical identity)
+    if (pimpl->moe_experts) {
+        int n_permuted = 0;
+        for (int il = 0; il < (int) layers.size(); ++il) {
+            const auto * perm = pimpl->moe_experts->perm_for_layer(il);
+            ggml_tensor * gate = layers[il].ffn_gate_inp;
+            if (!perm || !gate || gate->ne[1] != (int64_t) perm->size()) {
+                continue;
+            }
+            const size_t n_rows = (size_t) gate->ne[1];
+            const size_t row_bytes = (size_t) gate->nb[1];
+            const size_t total_bytes = n_rows * row_bytes;
+            std::vector<uint8_t> orig(total_bytes);
+            std::vector<uint8_t> reordered(total_bytes);
+            ggml_backend_tensor_get(gate, orig.data(), 0, total_bytes);
+            for (size_t new_id = 0; new_id < n_rows; ++new_id) {
+                const size_t old_id = (size_t) (*perm)[new_id];
+                std::memcpy(reordered.data() + new_id * row_bytes,
+                            orig.data() + old_id * row_bytes,
+                            row_bytes);
+            }
+            ggml_backend_tensor_set(gate, reordered.data(), 0, total_bytes);
+            ++n_permuted;
+        }
+        if (n_permuted > 0) {
+            LLAMA_LOG_INFO("%s: applied co-activation expert permutation to %d router layers\n", __func__, n_permuted);
+        }
+    }
+
     if (use_mmap_buffer) {
         for (auto & mapping : ml.mappings) {
             pimpl->mappings.emplace_back(std::move(mapping));
@@ -2222,6 +2251,13 @@ int32_t llama_model::moe_prefetch_slots() const {
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
     int32_t k = d ? atoi(d) : 8;
     return std::max(0, std::min(k, 64));
+}
+
+const std::vector<int32_t> * llama_model::moe_experts_perm(int32_t layer) const {
+    if (!pimpl->moe_experts) {
+        return nullptr;
+    }
+    return pimpl->moe_experts->perm_for_layer(layer);
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {

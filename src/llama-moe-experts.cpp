@@ -145,11 +145,35 @@ llama_moe_experts::llama_moe_experts(const char * input_path) {
         throw std::runtime_error("MoE experts manifest has no routed expert tensors");
     }
     n_layer = (int32_t) layers.size();
+
+    // Optional per-layer expert permutation (new_id -> old_id) for co-activation disk layout
+    if (manifest.contains("layer_perms") && manifest.at("layer_perms").is_object()) {
+        for (const auto & item : manifest.at("layer_perms").items()) {
+            const int32_t il = std::stoi(item.key());
+            std::vector<int32_t> perm = item.value().get<std::vector<int32_t>>();
+            if ((int32_t) perm.size() != n_expert) {
+                throw std::runtime_error(format("invalid layer_perms length for layer %d", il));
+            }
+            std::vector<uint8_t> seen((size_t) n_expert, 0);
+            for (int32_t v : perm) {
+                if (v < 0 || v >= n_expert || seen[v]) {
+                    throw std::runtime_error(format("invalid layer_perms bijection for layer %d", il));
+                }
+                seen[v] = 1;
+            }
+            layer_perms.emplace(il, std::move(perm));
+        }
+    }
 }
 
 const llama_moe_experts_entry * llama_moe_experts::find(const char * tensor_name) const {
     const auto found = entries.find(tensor_name);
     return found == entries.end() ? nullptr : &found->second;
+}
+
+const std::vector<int32_t> * llama_moe_experts::perm_for_layer(int32_t layer) const {
+    const auto found = layer_perms.find(layer);
+    return found == layer_perms.end() ? nullptr : &found->second;
 }
 
 int32_t llama_moe_experts::expert_count() const {

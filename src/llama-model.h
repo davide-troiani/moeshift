@@ -709,6 +709,7 @@ struct llama_model {
     const std::vector<llama_layer> & moe_slot_layers() const;
 
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;
+    const std::vector<int32_t> * moe_experts_perm(int32_t layer) const;
 
     float get_rope_freq_base (const llama_cparams & cparams, int il) const;
     float get_rope_freq_scale(const llama_cparams & cparams, int il) const;

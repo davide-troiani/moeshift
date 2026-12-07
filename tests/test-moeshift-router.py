@@ -106,6 +106,7 @@ class RouterFixture(unittest.TestCase):
                 for key in ("moe-experts", "moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"):
                     value["args"].pop(key, None)
                 del value["env"]
+                value["args"]["mmproj"] = "vision/projector.gguf"
             self.config["models"][name] = value
         if hasattr(self, "http_timeout"):
             self.config["timeout"] = self.http_timeout
@@ -231,6 +232,8 @@ class RouterTest(RouterFixture):
         self.assertEqual(b["args"]["--ctx-size"], "4096")
         self.assertEqual(b["path"], "/v1/completions")
         self.assertNotIn("--moe-experts", b["args"])
+        self.assertNotIn("--mmproj", a["args"])
+        self.assertEqual(b["args"]["--mmproj"], str(self.root / "vision/projector.gguf"))
         self.assertEqual(b["env"], {"LLAMA_MOE_F_NOCACHE": "0"})
         self.assertEqual(self.request("POST", "/v1/completions", {"model": "fail"})[0], 503)
         recovered = self.infer("a")
@@ -303,6 +306,28 @@ class RouterTest(RouterFixture):
         self.path.write_text(json.dumps(self.config))
         result = subprocess.run([BINARY, "--config", str(self.path)], capture_output=True, timeout=5)
         self.assertIn(b"require moe-experts", result.stderr)
+
+    def test_projector_path_must_be_a_nonempty_string(self):
+        self.stop()
+        for value in (None, 42, "", "bad\0path"):
+            with self.subTest(mmproj=value):
+                self.config["models"]["b"]["args"]["mmproj"] = value
+                self.path.write_text(json.dumps(self.config))
+                result = subprocess.run([BINARY, "--config", str(self.path)],
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1)
+
+    def test_reject_image_urls_that_are_not_embedded(self):
+        for url in ("https://example.test/image.png", "file://image.png"):
+            with self.subTest(url=url):
+                status, body = self.request("POST", "/v1/chat/completions", {
+                    "model": "b",
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ]}],
+                })
+                self.assertEqual(status, 400, body)
+                self.assertFalse(self.events.exists(), "Invalid media must not start a worker")
 
     def test_timeout_validation(self):
         self.stop()

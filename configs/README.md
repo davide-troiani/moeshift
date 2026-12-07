@@ -84,6 +84,44 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
+## Images with Qwen4
+
+Download [the Qwen4-35B-A3B F16 vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf).
+Add `"mmproj": "/path/to/mmproj-F16.gguf"` to `args` for your existing
+Qwen4-35B-A3B model. Keep the existing model ID, GGUF shards and expert
+directory. Relative projector paths resolve from the configuration file.
+MoEShift loads the projector with the model on the first request. The
+projector and its working buffers require additional memory.
+
+On `POST /v1/chat/completions`, send an array of `text` and `image_url`
+parts in the user message. Put the image bytes in a base64 data URL. The
+server accepts inline images, so the client reads local files or fetches
+remote images before sending them. This example sends a PNG:
+
+```sh
+python3 - image.png qwen4-35b-a3b-q4-k-m <<'PYTHON' | \
+  curl -sS http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @-
+import base64
+import json
+from pathlib import Path
+import sys
+
+image = base64.b64encode(Path(sys.argv[1]).read_bytes()).decode()
+print(json.dumps({
+    "model": sys.argv[2],
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}},
+    ]}],
+    "max_tokens": 128,
+}))
+PYTHON
+```
+
+Use the alias and port from your configuration. Text-only chat still works
+with the same alias. Set `"stream": true` in the request for SSE output.
+
 ## Configuration reference
 
 Lookup order: explicit `--config FILE`, `moeshift.json` in the current directory,
@@ -114,6 +152,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `host`, `port` | `127.0.0.1`, `8080`; localhost only |
 | `timeout` | `600` seconds; HTTP read/write timeout for the public server, proxy and worker. Integer in `1..2147483`. Increase it for slow prompt processing or long non-streaming responses. |
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest for SSD profiles |
+| `args.mmproj` | Optional path to the matching GGUF vision projector for image input in chat |
 | `args.alias` | Model ID; must equal its key under `models` |
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |

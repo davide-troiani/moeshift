@@ -118,7 +118,7 @@ struct les_worker {
                 }
             } else {
                 args.push_back("--" + item.key());
-                args.push_back(item.key() == "model" || item.key() == "moe-experts"
+                args.push_back(item.key() == "model" || item.key() == "mmproj" || item.key() == "moe-experts"
                         ? resolve_path(base, item.value()) : scalar(item.value()));
             }
         }
@@ -236,6 +236,7 @@ void validate_config(const json & config, const std::filesystem::path & base, st
         check_keys(args, moeshift_model_options);
         check_keys(env, allowed_env);
         resolve_path(base, args.at("model"));
+        if (args.contains("mmproj")) resolve_path(base, args.at("mmproj"));
         if (args.contains("moe-experts")) resolve_path(base, args.at("moe-experts"));
         if (!args.contains("moe-experts")) {
             for (const auto & key : {"moe-prefill-bank", "moe-decode-bank", "prefill-max-tokens"}) {
@@ -329,6 +330,22 @@ int run_les_router(const char * config_path, const volatile std::sig_atomic_t & 
             const auto name = body["model"].get<std::string>();
             if (!models.contains(name)) {
                 return error(404, "Unknown model: " + name);
+            }
+            const auto messages = body.find("messages");
+            if (req.path == "/v1/chat/completions" && messages != body.end() && messages->is_array()) {
+                // Keep media retrieval on the client side of the localhost API.
+                for (const auto & message : *messages) {
+                    const auto content = message.find("content");
+                    if (content == message.end() || !content->is_array()) { continue; }
+                    for (const auto & part : *content) {
+                        if (!part.contains("type") || part["type"] != "image_url") { continue; }
+                        const auto image = part.find("image_url");
+                        if (image == part.end() || !image->contains("url") || !(*image)["url"].is_string() ||
+                            (*image)["url"].get_ref<const std::string &>().rfind("data:image/", 0) != 0) {
+                            return error(400, "image_url.url must be a base64 data:image/ URL");
+                        }
+                    }
+                }
             }
             const auto cancelled = [&req, &stop_requested] { return stop_requested || req.should_stop(); };
             std::unique_lock<std::mutex> lock(mutex);

@@ -17,7 +17,7 @@ They can also load directly from GGUF, which may require much more memory.
 
 | Model / architecture | Tested quantization | Verification |
 |---|---|---|
-| Qwen4-35B-A3B — `qwen4exp` | UD-Q4_K_M | Short and long prompts tested with SSD streaming |
+| Qwen4-35B-A3B — `qwen4exp` | UD-Q4_K_M | Short and long text prompts tested with SSD streaming. PNG input checked on Metal with the matching F16 projector, including streamed and non-streamed replies. |
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
 | Inkling 2 Mini — `inkling2_loop` | Unsloth UD-Q4_K_XL | Available in the setup wizard. Short and long prompts tested with shared loop decode windows and prepared experts on Apple Silicon. See the [Inkling configuration](../configs/inkling-2-mini.json). |
 
@@ -50,8 +50,10 @@ from a source build. These models do not need extracted experts.
 | `gpt-oss`, `lfm2`, `lfm2moe`, `smallthinker`, `seed_oss`, `grovemoe`, `apertus`, `minimax-m2` | Not tested with trained models |
 | `rnd1`, `mimo2`, `step35`, `maincoder`, `talkie` | Not tested with trained models |
 
-For image or audio input, use the tools below with a matching model and
-companion files. The MoEShift HTTP server accepts text only.
+The MoEShift chat endpoint accepts inline images when a profile loads a
+matching vision projector. See [Qwen4 image setup](../configs/README.md#images-with-qwen4).
+The table above records trained-model verification. See the tools below for
+additional multimodal use cases.
 
 ## Tools for other tasks
 

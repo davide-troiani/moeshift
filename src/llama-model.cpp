@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-mmap-range.h"
 #include "llama-moe-experts.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
@@ -997,6 +998,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::unique_ptr<llama_mmap_range>> weight_mappings;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -1292,6 +1294,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_weights = inkling ? inkling->n_phys : n_layer;
 
     const bool use_mmap_buffer = true;
+    // Capture the request before Qwen4 disables whole-shard mmap and prefetch.
+    const bool map_qwen4_weights = arch == LLM_ARCH_QWEN4EXP && moe_slot_bank_enabled() &&
+        ml.use_mmap && !ml.files.empty() && !ml.no_alloc && !ml.check_tensors && !use_mlock;
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
@@ -1619,27 +1624,64 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 buf_map.emplace(idx, buf);
             }
         } else {
-            ggml_backend_buffer_t buf;
-            if (ml.no_alloc) {
-                buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
-                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
-                    t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
+            if (map_qwen4_weights && is_default_buft && buffer_from_host_ptr_supported &&
+                (dev == cpu_dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0)) {
+                for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+                    if ((tensor != tok_embd && tensor != output) || tensor->view_src || tensor->data) {
+                        continue;
+                    }
+                    const auto & weight = ml.require_weight(tensor->name);
+                    if (weight.offs % ggml_backend_buft_get_alignment(buft) != 0) {
+                        continue;
+                    }
+                    const size_t size = ggml_nbytes(tensor);
+                    auto mapping = std::make_unique<llama_mmap_range>(ml.files.at(weight.idx)->file_id(), weight.offs, size);
+                    if (!mapping->base) {
+                        continue;
+                    }
+                    ggml_backend_buffer_ptr buffer(ggml_backend_dev_buffer_from_host_ptr(dev, mapping->base, mapping->size, size));
+                    if (!buffer) {
+                        continue;
+                    }
+                    auto * data = static_cast<char *>(mapping->base) + mapping->prefix;
+                    if (ggml_backend_tensor_alloc(buffer.get(), tensor, data) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error(format("failed to bind mapped tensor '%s'", tensor->name));
+                    }
+                    LLAMA_LOG_INFO("%s: file-backed tensor %s (%zu bytes)\n", __func__, tensor->name, size);
+                    ml.file_backed_tensors.insert(tensor);
+                    pimpl->weight_mappings.emplace_back(std::move(mapping));
+                    bufs.emplace_back(std::move(buffer));
+                }
+            }
+            if (!bufs.empty() && ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft) == 0) {
+                for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
+                    if (tensor->view_src && !tensor->buffer && ggml_backend_view_init(tensor) != GGML_STATUS_SUCCESS) {
+                        throw std::runtime_error(format("failed to initialize mapped tensor view '%s'", tensor->name));
+                    }
                 }
             } else {
-                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
-            }
-            if (buf == nullptr) {
-                throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
-            }
-            if (use_mlock && ggml_backend_buffer_is_host(buf)) {
-                pimpl->mlock_bufs.emplace_back(new llama_mlock);
-                auto & mlock_buf = pimpl->mlock_bufs.back();
-                mlock_buf->init   (ggml_backend_buffer_get_base(buf));
-                mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
-            }
-            bufs.emplace_back(buf);
-            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
-                buf_map.emplace(idx, buf);
+                ggml_backend_buffer_t buf;
+                if (ml.no_alloc) {
+                    buf = ggml_backend_buft_alloc_buffer(buft, /*size =*/ 0); // dummy buffer
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                        t->buffer = buf; // set dummy buffer for weights so that the backend scheduler won't try to allocate them
+                    }
+                } else {
+                    buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+                }
+                if (buf == nullptr) {
+                    throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
+                }
+                if (use_mlock && ggml_backend_buffer_is_host(buf)) {
+                    pimpl->mlock_bufs.emplace_back(new llama_mlock);
+                    auto & mlock_buf = pimpl->mlock_bufs.back();
+                    mlock_buf->init   (ggml_backend_buffer_get_base(buf));
+                    mlock_buf->grow_to(ggml_backend_buffer_get_size(buf));
+                }
+                bufs.emplace_back(buf);
+                for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                    buf_map.emplace(idx, buf);
+                }
             }
         }
 

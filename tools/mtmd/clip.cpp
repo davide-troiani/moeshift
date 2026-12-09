@@ -9,10 +9,12 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "src/llama-mmap-range.h"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -152,7 +154,9 @@ struct clip_ctx {
 
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
+    std::unique_ptr<llama_mmap_range> weight_mapping;
     ggml_backend_buffer_ptr buf;
+    bool mmap_weights = false;
 
 
     int max_nodes = 8192;
@@ -170,6 +174,7 @@ struct clip_ctx {
     clip_ctx(clip_context_params & ctx_params) {
         flash_attn_type = ctx_params.flash_attn_type;
         no_alloc = ctx_params.no_alloc;
+        mmap_weights = ctx_params.mmap_weights;
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
@@ -1671,6 +1676,60 @@ struct clip_model_loader {
         }
     }
 
+    bool map_weights(clip_ctx & ctx_clip, const std::map<std::string, size_t> & offsets) {
+#if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
+        auto * dev = ggml_backend_get_device(ctx_clip.backend);
+        if (ctx_clip.model.proj_type != PROJECTOR_TYPE_QWEN3VL ||
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") != 0) {
+            return false;
+        }
+
+        const size_t alignment = ggml_backend_buft_get_alignment(ggml_backend_dev_buffer_type(dev));
+        size_t first = SIZE_MAX;
+        size_t last = 0;
+        for (auto * tensor = ggml_get_first_tensor(ctx_clip.ctx_data.get()); tensor;
+             tensor = ggml_get_next_tensor(ctx_clip.ctx_data.get(), tensor)) {
+            const size_t offset = offsets.at(tensor->name);
+            const size_t size = ggml_nbytes(tensor);
+            if (offset % alignment || size > SIZE_MAX - offset) {
+                return false;
+            }
+            first = std::min(first, offset);
+            last = std::max(last, offset + size);
+        }
+        std::unique_ptr<FILE, decltype(&fclose)> file(fopen(fname.c_str(), "rb"), fclose);
+        if (!file || first >= last) {
+            return false;
+        }
+
+        auto mapping = std::make_unique<llama_mmap_range>(fileno(file.get()), first, last - first);
+        if (!mapping->base) {
+            return false;
+        }
+        ggml_backend_buffer_ptr buffer(ggml_backend_dev_buffer_from_host_ptr(dev, mapping->base, mapping->size,
+            ggml_get_max_tensor_size(ctx_clip.ctx_data.get())));
+        if (!buffer) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto * tensor = ggml_get_first_tensor(ctx_clip.ctx_data.get()); tensor;
+             tensor = ggml_get_next_tensor(ctx_clip.ctx_data.get(), tensor)) {
+            auto * data = static_cast<char *>(mapping->base) + mapping->prefix + (offsets.at(tensor->name) - first);
+            if (ggml_backend_tensor_alloc(buffer.get(), tensor, data) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error(string_format("failed to bind mapped projector tensor '%s'", tensor->name));
+            }
+        }
+        LOG_INF("%s: file-backed projector weights (%zu bytes)\n", __func__, last - first);
+        ctx_clip.weight_mapping = std::move(mapping);
+        ctx_clip.buf = std::move(buffer);
+        return true;
+#else
+        (void) ctx_clip;
+        (void) offsets;
+        return false;
+#endif
+    }
+
     void load_tensors(clip_ctx & ctx_clip) {
         auto & model = ctx_clip.model;
         auto & hparams = model.hparams;
@@ -2669,7 +2728,7 @@ struct clip_model_loader {
         }
 
         // load data
-        if (!ctx_clip.no_alloc) {
+        if (!ctx_clip.no_alloc && !(ctx_clip.mmap_weights && map_weights(ctx_clip, tensor_offset))) {
             std::vector<uint8_t> read_buf;
 
             // alloc memory and offload data

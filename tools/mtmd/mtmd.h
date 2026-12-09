@@ -285,9 +285,13 @@ MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 } // extern "C"
 #endif
 
+#ifdef __cplusplus
+// Selective file-backed loading for the server.
+MTMD_API mtmd_context * mtmd_init_from_file_with_mmap(
+    const char * mmproj_fname, const llama_model * text_model, mtmd_context_params ctx_params, bool mmap_weights);
+
 // Get memory usage of the current model in bytes, per backend device
 // Note: this is an unstable API, used internally by fit_params; it WILL be removed or changed without deprecation
-#ifdef __cplusplus
 MTMD_API std::map<ggml_backend_dev_t, size_t> mtmd_get_memory_usage(
     const char * mmproj_fname,
     struct mtmd_context_params ctx_params);

@@ -17,7 +17,7 @@ They can also load directly from GGUF, which may require much more memory.
 
 | Model / architecture | Tested quantization | Verification |
 |---|---|---|
-| Qwen4-35B-A3B — `qwen4exp` | UD-Q4_K_M | Short and long text prompts tested with SSD streaming. PNG input checked on Metal with the matching F16 projector, including streamed and non-streamed replies. |
+| Qwen4-35B-A3B — `qwen4exp` | UD-Q4_K_M, GSQ-RCO IQ3_XXS | Text and PNG input tested on Metal with SSD streaming and the F16 projector. [Selective weight mapping](../configs/README.md#selective-weight-mapping) measured with IQ3_XXS. |
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
 | Inkling 2 Mini — `inkling2_loop` | Unsloth UD-Q4_K_XL | Available in the setup wizard. Short and long prompts tested with shared loop decode windows and prepared experts on Apple Silicon. See the [Inkling configuration](../configs/inkling-2-mini.json). |
 

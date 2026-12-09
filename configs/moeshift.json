@@ -17,7 +17,7 @@
         "cache-type-k": "q8_0",
         "cache-type-v": "q8_0",
         "threads": 8,
-        "no-mmap": true,
+        "no-mmap": false,
         "alias": "qwen4-35b-a3b-q4-k-m"
       },
       "env": {

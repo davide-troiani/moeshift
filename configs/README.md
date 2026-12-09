@@ -84,6 +84,44 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
+## Images with Qwen4
+
+Download [the Qwen4-35B-A3B F16 vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf).
+Add `"mmproj": "/path/to/mmproj-F16.gguf"` to `args` for your existing
+Qwen4-35B-A3B model. Keep the existing model ID, GGUF shards and expert
+directory. Relative projector paths resolve from the configuration file.
+MoEShift loads the projector with the model on the first request. The
+projector and its working buffers require additional memory.
+
+On `POST /v1/chat/completions`, send an array of `text` and `image_url`
+parts in the user message. Put the image bytes in a base64 data URL. The
+server accepts inline images, so the client reads local files or fetches
+remote images before sending them. This example sends a PNG:
+
+```sh
+python3 - image.png qwen4-35b-a3b-q4-k-m <<'PYTHON' | \
+  curl -sS http://127.0.0.1:8080/v1/chat/completions \
+    -H 'Content-Type: application/json' --data-binary @-
+import base64
+import json
+from pathlib import Path
+import sys
+
+image = base64.b64encode(Path(sys.argv[1]).read_bytes()).decode()
+print(json.dumps({
+    "model": sys.argv[2],
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + image}},
+    ]}],
+    "max_tokens": 128,
+}))
+PYTHON
+```
+
+Use the alias and port from your configuration. Text-only chat still works
+with the same alias. Set `"stream": true` in the request for SSE output.
+
 ## Configuration reference
 
 Lookup order: explicit `--config FILE`, `moeshift.json` in the current directory,
@@ -114,6 +152,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `host`, `port` | `127.0.0.1`, `8080`; localhost only |
 | `timeout` | `600` seconds; HTTP read/write timeout for the public server, proxy and worker. Integer in `1..2147483`. Increase it for slow prompt processing or long non-streaming responses. |
 | `args.model`, `args.moe-experts` | First GGUF shard (required); matching expert directory/manifest for SSD profiles |
+| `args.mmproj` | Optional path to the matching GGUF vision projector for image input in chat |
 | `args.alias` | Model ID; must equal its key under `models` |
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |
@@ -121,7 +160,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
-| `args.no-mmap` | `true` for explicit reads of model weights |
+| `args.no-mmap` | `false` for Qwen4 to enable [selective weight mapping](#selective-weight-mapping) on Apple Silicon; `true` to disable mapping. |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` protected slots for Qwen4 and Inkling, `24` for Flash Next. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
@@ -138,4 +177,11 @@ keepalive terminate with the server, including after a forced server exit.
 
 The installed template is `share/moeshift/moeshift.json`. Guided setup writes only the selected model configuration. Manual setup copies both example model configurations and prints the config location. File paths in the generated model configuration are absolute. Downloaded GGUFs and experts live under `~/.moeshift/models/<model-id>/`; local GGUFs stay in place.
 
+Existing configurations are not updated automatically; set `"no-mmap": false` in an existing Qwen4 configuration to enable selective weight mapping.
+
 An invalid user configuration can be reconfigured interactively. MoEShift reports the reason and saves the original next to the replacement. For unattended startup, supply an existing configuration or pass `--config FILE`.
+
+## Selective weight mapping
+
+With `"no-mmap": false` the worker maps the token embedding, output weights and
+compatible Metal vision projector read-only from the GGUF files.

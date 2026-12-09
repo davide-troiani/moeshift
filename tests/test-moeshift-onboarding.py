@@ -110,6 +110,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(list(models), ["qwen4-35b-a3b-q4-k-m"])
         args = models[preset.alias]["args"]
         self.assertEqual(args["moe-prefill-bank"], 256)
+        self.assertIs(args["no-mmap"], False)
         self.assertTrue(Path(args["model"]).samefile(first))
         self.assertTrue(Path(args["model"]).with_name(second.name).samefile(moved))
         self.assertIn("Still needed: " + second.name, self.log.getvalue())

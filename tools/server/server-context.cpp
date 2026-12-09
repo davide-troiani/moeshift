@@ -1014,7 +1014,9 @@ private:
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            const bool mmap_weights = model_tgt->arch == LLM_ARCH_QWEN4EXP && params_base.use_mmap &&
+                !params_base.moe_experts.empty();
+            mctx = mtmd_init_from_file_with_mmap(mmproj_path.c_str(), model_tgt, mparams, mmap_weights);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;

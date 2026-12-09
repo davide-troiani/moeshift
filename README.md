@@ -49,7 +49,7 @@ streaming, 256 prefill slots and MTP disabled.
 | Measurement | Short prompt | Long prompt |
 |---|---:|---:|
 | Input tokens | 83 | 6,071 |
-| Total RAM occupied | **5.3GB** | **5.5GB** |
+| Total RAM occupied | **3.5GB** | **3.7GB** |
 | Prompt processing | - | **339.63 tok/s** |
 | Text generation | **20.00 tok/s** | **19.08 tok/s** |
 | Wall time for a 512-token reply | 27.35 s | 47.65 s |

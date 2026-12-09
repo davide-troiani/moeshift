@@ -227,7 +227,10 @@ void validate_config(const json & config, const std::filesystem::path & base, st
     const std::set<std::string> allowed_env{
         "LLAMA_GPU_KEEPALIVE", "LLAMA_MOE_DECODE_WINDOW", "LLAMA_MOE_LOOKAHEAD_PREFETCH",
         "LLAMA_MOE_PREFETCH_READ", "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH",
-        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET"};
+        "LLAMA_MOE_PREFILL_PIPELINE", "LLAMA_MOE_PROTECTED_SLOTS", "LLAMA_MOE_QUIET",
+        "LLAMA_MOE_SWEEP",
+        "LLAMA_ANE_PREFILL_DIR", "LLAMA_ANE_MIN_TOKENS", "LLAMA_ANE_VERBOSE",
+        "LLAMA_ANE_RELEASE_ON_DECODE", "LLAMA_ANE_NO_SHEXP", "LLAMA_ANE_THERMAL_GUARD"};
     for (const auto & entry : models.items()) {
         scalar(entry.key());
         check_keys(entry.value(), {"args", "env"});

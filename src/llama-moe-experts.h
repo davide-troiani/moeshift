@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 struct llama_moe_experts_entry {
     int32_t layer = -1;
@@ -25,6 +26,7 @@ public:
     explicit llama_moe_experts(const char * input_path);
 
     const llama_moe_experts_entry * find(const char * tensor_name) const;
+    const std::vector<int32_t> * perm_for_layer(int32_t layer) const;
 
     int32_t expert_count() const;
     int32_t expert_used_count() const;
@@ -37,4 +39,5 @@ private:
     int32_t n_layer = 0;
     size_t bytes_per_slot = 0;
     std::unordered_map<std::string, llama_moe_experts_entry> entries;
+    std::unordered_map<int32_t, std::vector<int32_t>> layer_perms;
 };

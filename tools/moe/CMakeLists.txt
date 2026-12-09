@@ -1,0 +1,5 @@
+set(TARGET moeshift-repack-hotcold)
+add_executable(${TARGET} moeshift_repack_hotcold.cpp)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/vendor)
+target_link_libraries(${TARGET} PRIVATE ggml-base ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

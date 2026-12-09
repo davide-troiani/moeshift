@@ -122,13 +122,26 @@ ggml_tensor * llama_moe_tensor_loader::create(const LLM_TN_IMPL & tensor_name,
         // 这里一律先按「非必需」创建，避免 create_tensor 在 gguf 缺项时直接抛；
         // 找不到来源时再按调用方传的 flags 决定是否报错。
         const bool required = !(flags & llama_model_loader::TENSOR_NOT_REQUIRED);
-        ggml_tensor * tensor = model.create_tensor_own_alloc(
-            ml, tensor_name, dims, flags | llama_model_loader::TENSOR_NOT_REQUIRED);
+        const std::string tname_str = tensor_name.str();
+        const auto * entry = model.moe_experts_entry(tname_str.c_str());
 
-        const auto * entry = model.moe_experts_entry(tensor_name.str().c_str());
-
-        if (!tensor && entry) {
+        ggml_tensor * tensor = nullptr;
+        if (model.moe_slot_bank_enabled() && entry) {
+            // Honor quant_type in experts/manifest.json even if GGUF shards hold a different quant
+            const bool existed_in_gguf = (ml.get_weight(tname_str.c_str()) != nullptr);
+            if (existed_in_gguf) {
+                ml.weights_map.erase(tname_str);
+            }
             tensor = model.create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
+            if (existed_in_gguf) {
+                ml.n_created_synthesized--;
+            }
+        } else {
+            tensor = model.create_tensor_own_alloc(
+                ml, tensor_name, dims, flags | llama_model_loader::TENSOR_NOT_REQUIRED);
+            if (!tensor && entry) {
+                tensor = model.create_expert_tensor_from_manifest(ml, tensor_name, dims, entry->type);
+            }
         }
         if (!tensor) {
             if (required && model.moe_slot_bank_enabled()) {

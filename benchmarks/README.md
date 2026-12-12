@@ -4,7 +4,9 @@ Run the same LLM requests on your Mac and share the results through the
 [Benchmark result issue form](https://github.com/davide-troiani/moeshift/issues/new?template=benchmark_result.yml).
 Keep your normal working conditions: other apps, battery operation, Low Power
 Mode and different Mac models are all useful contexts. Describe them manually
-in the issue; the runner collects no system or personal information.
+in the issue. The runner collects no system or personal information.
+
+For the main README's measurements, see [Qwen4 on Apple Silicon](#qwen4-on-apple-silicon).
 
 ## Run the benchmark
 
@@ -93,8 +95,7 @@ before/after readings from memory attributable to MoEShift.
 Prompt caching is disabled, but expert caches and macOS file caches remain active.
 These are warm-run measurements under your stated conditions, not cold-storage
 benchmarks. Other applications can stay open; avoid other requests to MoEShift
-while measuring so queue time does not distort the results. This protocol differs
-from the historical 256-output-token comparison in the main README.
+while measuring so queue time does not distort the results.
 
 ## Manual curl alternative
 

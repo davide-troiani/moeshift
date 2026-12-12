@@ -84,6 +84,30 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
+## Qwen4 RCO-GSQ IQ3_XXS
+
+This is the manual profile used for the [Qwen4 benchmarks](../README.md#tests-and-benchmarks).
+Allow 70 GB on the SSD for both GGUF files and the extracted experts.
+
+1. Install MoEShift with `brew install davide-troiani/moeshift/moeshift`
+   or [build from source](../docs/build.md). You can skip the wizard.
+2. From [ISTA-DASLab's Qwen4 files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
+   download `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` and
+   `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`. Put them in the same directory.
+   Rename the BF16 table to `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`.
+3. Use the [extraction and verification commands](#manual-setup) in step 2
+   above with `MODEL` pointing to the first IQ3_XXS shard and `EXPERTS`
+   pointing to a new directory for this quantization.
+4. Save a copy of the [configuration template](moeshift.json) as
+   `qwen4-iq3.json`. Keep just the Qwen4 entry under `models`. Change its key
+   and `args.alias` to `qwen4-35b-a3b-rco-gsq-iq3-xxs`. Set `args.model`
+   and `args.moe-experts` to the full paths from step 3. Set `args.threads`
+   to `10`, `env.LLAMA_MOE_PROTECTED_SLOTS` to `14` and
+   `env.LLAMA_MOE_QUIET` to `0` for the benchmark diagnostics.
+5. Run `moeshift --config qwen4-iq3.json` in the directory containing the
+   config. Point your client at `http://127.0.0.1:8080/v1` with the model ID
+   from step 4.
+
 ## Images with Qwen4
 
 Download [the Qwen4-35B-A3B F16 vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf).

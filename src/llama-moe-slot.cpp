@@ -36,6 +36,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <dispatch/dispatch.h>
 #include <sys/mman.h>
 #include <TargetConditionals.h>
 #endif
@@ -625,6 +626,43 @@ struct llama_moe_slot_runtime::impl {
     uint64_t last_pf_pub = 0;
 
     std::vector<void *> demand_tickets;
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    dispatch_group_t readers = nullptr;
+
+    // The last reader publishes the whole layer to Metal. Keep the existing
+    // ticket and slot order, without creating a coordinator and threads per layer.
+    struct demand_batch {
+        impl * runtime;
+        layer_state & state;
+        std::vector<pending_install> pending;
+        void * ticket;
+        uint64_t epoch;
+        int next_layer;
+        std::vector<int32_t> next;
+        std::atomic<int> remaining;
+        std::atomic<size_t> cursor{0};
+        int64_t start = now_ns();
+
+        static void read(void * ptr) {
+            auto & batch = *static_cast<demand_batch *>(ptr);
+            auto & runtime = *batch.runtime;
+            try {
+                for (;;) {
+                    const size_t i = batch.cursor.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= batch.pending.size()) break;
+                    runtime.read_experts_directv(batch.state, &batch.pending[i], 1, true);
+                }
+                if (batch.remaining.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+                runtime.install_ns.fetch_add(now_ns() - batch.start, std::memory_order_relaxed);
+                les_io_signal(batch.ticket, batch.epoch);
+                if (!batch.next.empty()) runtime.lookahead.arm(batch.next_layer, batch.next);
+                delete &batch;
+            } catch (const std::exception & e) {
+                GGML_ABORT("demand expert read failed: %s", e.what());
+            }
+        }
+    };
+#endif
     int decode_aliases = 0;
 std::vector<std::thread> demand_threads;
 
@@ -633,6 +671,9 @@ std::vector<int32_t> demand_next;
 std::atomic<uint64_t> loop_cached_bytes{0};
 
 void join_demand() {
+#if defined(__APPLE__) && defined(GGML_USE_METAL)
+    if (readers) dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+#endif
     for (auto & thread : demand_threads) if (thread.joinable()) thread.join();
 }
 
@@ -676,6 +717,18 @@ install_timing start_demand(
         1, std::min(moe_ssd_io_threads(), queued.n)
     );
 
+#if defined(__APPLE__)
+    if (model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048) {
+        if (!readers) readers = dispatch_group_create();
+        auto * batch = new demand_batch{this, state, pending, demand_ticket, epoch,
+                                        demand_next_layer, std::move(demand_next), {queued.n_th}};
+        auto queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        for (int i = 0; i < queued.n_th; ++i) {
+            dispatch_group_async_f(readers, queue, batch, demand_batch::read);
+        }
+        return queued;
+    }
+#endif
     if (!state.loop_peers.empty()) {
         state.demand_ready.store(false, std::memory_order_relaxed);
     }
@@ -1336,6 +1389,9 @@ install_timing start_demand(
     ~impl() {
         join_demand();
 #ifdef GGML_USE_METAL
+#ifdef __APPLE__
+        if (readers) dispatch_release(readers);
+#endif
         for (void * ticket : demand_tickets) les_io_destroy(ticket);
 #endif
         stop_prefill_read();

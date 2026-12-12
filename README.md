@@ -8,7 +8,7 @@ Run Qwen4-35B-A3B GSQ-RCO IQ3_XXS at **36 tok/s** with just **3.43GB peak RAM** 
 
 ![Qwen4-35B-A3B GSQ-RCO IQ3_XXS writing a story about a self-aware coffee machine in OpenCode](assets/moeshift-opencode-demo.gif)
 
-*Qwen4-35B-A3B RCO-GSQ IQ3_XXS in OpenCode*
+*Qwen4-35B-A3B GSQ-RCO IQ3_XXS in OpenCode*
 
 ## Tests and benchmarks
 
@@ -39,7 +39,7 @@ Each fresh server received **522 input tokens** and generated **256 tokens**.
 MoEShift's median covers three launches (13.27–13.91 s). The 
 Splash run loaded all the weights in RAM and took 11.42 s
 to signal readiness and 2.31 s to answer.
-[Test method and source data](benchmarks/README.md#qwen4-on-apple-silicon)
+[Qwen4 benchmark setup](configs/README.md#qwen4-gsq-rco-iq3_xxs)
 
 [splash]: https://huggingface.co/datasets/pratikgx/qwen4-35b-a3b-round2-m5-pro-mac-mini-bench/blob/main/results/fast_splash.json
 
@@ -48,21 +48,18 @@ to signal readiness and 2.31 s to answer.
 You'll need an Apple Silicon Mac with at least **8 GB of RAM** and
 [Homebrew](https://brew.sh/).
 
-For the model in the demo, follow the [manual IQ3_XXS setup](configs/README.md#qwen4-iq3_xxs).
-Allow **70 GB of SSD space** for the model files and prepared experts.
-For a guided install, run the setup wizard below.
-
 ```sh
 brew install davide-troiani/moeshift/moeshift
 moeshift
 ```
 
-Choose a model on first launch. MoEShift downloads it, prepares the files
-and starts a localhost server that handles one inference request at a time.
+Choose a model on first launch. The first preset uses the same Qwen4
+quantization as the demo. MoEShift downloads the model, prepares the files and
+starts a localhost server that handles one inference request at a time.
 
 | Setup wizard preset | Free SSD space | Model ID |
 |---|---:|---|
-| Qwen4-35B-A3B · UD-Q4_K_M | 56 GB | `qwen4-35b-a3b-q4-k-m` |
+| Qwen4-35B-A3B · GSQ-RCO IQ3_XXS | 70 GB | `qwen4-35b-a3b-rco-gsq-iq3-xxs` |
 | Qwen 3.8 Flash Next (125B) | 120 GB | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` |
 | Inkling 2 Mini (26B) | 34 GB | `inkling-2-mini` |
 
@@ -98,11 +95,9 @@ MoEShift builds on [tc-mb/llama.cpp-omni](https://github.com/tc-mb/llama.cpp-omn
 [llama.cpp](https://github.com/ggml-org/llama.cpp) and
 [ggml](https://github.com/ggml-org/ggml).
 
-The models above use files published by
-ISTA-DASLab ([Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
-[Flash Next](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF))
-and Unsloth ([Qwen4](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q4_K_M),
-[Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)).
+ISTA-DASLab publishes the [Qwen4](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+and [Flash Next](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)
+GSQ-RCO quantizations used by the wizard.
 
 Original Git history and copyright notices are retained. See [LICENSE](LICENSE)
 and the bundled third-party licenses. Model weights retain their own licenses.

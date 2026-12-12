@@ -3,9 +3,9 @@
   "port": 8080,
   "timeout": 600,
   "models": {
-    "qwen4-35b-a3b-q4-k-m": {
+    "qwen4-35b-a3b-rco-gsq-iq3-xxs": {
       "args": {
-        "model": "/path/to/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "model": "/path/to/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
         "moe-experts": "/path/to/experts",
         "ctx-size": 65536,
         "ctx-checkpoints": 1,
@@ -18,7 +18,7 @@
         "cache-type-v": "q8_0",
         "threads": 8,
         "no-mmap": false,
-        "alias": "qwen4-35b-a3b-q4-k-m"
+        "alias": "qwen4-35b-a3b-rco-gsq-iq3-xxs"
       },
       "env": {
         "LLAMA_MOE_QUIET": 1,

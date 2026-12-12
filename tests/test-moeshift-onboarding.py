@@ -90,7 +90,8 @@ class OnboardingTest(unittest.TestCase):
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file()
         writer.close()
-        files = tuple((remote, (self.source / Path(remote).name).stat().st_size) for remote, _ in preset.files)
+        files = tuple((remote, (self.source / preset.local_name(i)).stat().st_size)
+                      for i, (remote, _) in enumerate(preset.files))
         fixture = replace(preset, files=files, expert_bytes=data.nbytes * 2)
         presets = list(setup.PRESETS)
         presets[index] = fixture
@@ -99,7 +100,7 @@ class OnboardingTest(unittest.TestCase):
 
     def test_offline_split_missing_then_separate_shard(self):
         preset = self.fixture(0)
-        first, second = [self.source / Path(remote).name for remote, _ in preset.files]
+        first, second = [self.source / preset.local_name(i) for i in range(len(preset.files))]
         moved = self.home / second.name
         second.rename(moved)
         self.mock("onboarding.can_resolve", return_value=False)
@@ -107,7 +108,7 @@ class OnboardingTest(unittest.TestCase):
         with patch("onboarding.choose", return_value=0), patch("builtins.input", side_effect=[shlex.quote(str(first)), str(moved)]):
             self.assertTrue(setup.wizard(self.config, False))
         models = json.loads(self.config.read_text())["models"]
-        self.assertEqual(list(models), ["qwen4-35b-a3b-q4-k-m"])
+        self.assertEqual(list(models), ["qwen4-35b-a3b-rco-gsq-iq3-xxs"])
         args = models[preset.alias]["args"]
         self.assertEqual(args["moe-prefill-bank"], 256)
         self.assertIs(args["no-mmap"], False)
@@ -119,11 +120,11 @@ class OnboardingTest(unittest.TestCase):
         preset = self.fixture(0)
         snapshot = self.home / "snapshot"
         snapshot.mkdir()
-        for i, (remote, _) in enumerate(preset.files):
-            original = self.source / Path(remote).name
+        for i in range(len(preset.files)):
+            original = self.source / preset.local_name(i)
             blob = original.rename(self.source / str(i))
             (snapshot / original.name).symlink_to(blob)
-        with patch("builtins.input", return_value=str(snapshot / Path(preset.files[1][0]).name)):
+        with patch("builtins.input", return_value=str(snapshot / preset.local_name(1))):
             first = setup.local_files(preset, self.home)
         dest = setup.prepare(preset, first, self.home)
         self.assertTrue((dest / "manifest.json").exists())
@@ -131,12 +132,25 @@ class OnboardingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected sizes"):
             setup.prepare(preset, first, self.home)
 
+    def test_local_qwen_ngram_keeps_its_published_name(self):
+        preset = self.fixture(0)
+        remote = self.source / preset.files[1][0]
+        remote.parent.mkdir()
+        (self.source / preset.local_name(1)).rename(remote)
+        for selection in (self.source, self.source / preset.local_name(0)):
+            with self.subTest(selection=selection), patch("builtins.input", side_effect=[str(selection)]):
+                first = setup.local_files(preset, self.home)
+            paths = setup.experts.resolve_model_paths(first)
+            self.assertTrue(paths[0].samefile(self.source / preset.local_name(0)))
+            self.assertTrue(paths[1].samefile(remote))
+            self.assertEqual(paths[1].name, preset.local_name(1))
+
     def test_complete_managed_qwen_skips_source_and_download(self):
         preset = self.fixture(0)
         managed = self.home / ".moeshift/models" / preset.alias
         managed.mkdir(parents=True)
-        for remote, _ in preset.files:
-            name = Path(remote).name
+        for i in range(len(preset.files)):
+            name = preset.local_name(i)
             shutil.copyfile(self.source / name, managed / name)
         self.mock("onboarding.can_resolve", return_value=True)
         self.mock("onboarding.download", side_effect=AssertionError("unnecessary download"))
@@ -145,7 +159,7 @@ class OnboardingTest(unittest.TestCase):
         config = json.loads(self.config.read_text())
         self.assertEqual(list(config["models"]), [preset.alias])
         args = config["models"][preset.alias]["args"]
-        self.assertEqual(args["model"], str(managed / Path(preset.files[0][0]).name))
+        self.assertEqual(args["model"], str(managed / preset.local_name(0)))
         self.assertEqual(args["moe-experts"], str(managed / "experts"))
 
     def test_inkling_menu_order_and_default_config(self):
@@ -206,31 +220,43 @@ class OnboardingTest(unittest.TestCase):
         managed = self.home / "library"
         managed.mkdir()
         fake = self.home / "hf"
+        sources = {remote: preset.local_name(i) for i, (remote, _) in enumerate(preset.files)}
         fake.write_text(f"""#!{sys.executable}
-import shutil, sys
+import os, shutil, sys
 from pathlib import Path
 remote = Path(sys.argv[3])
 assert sys.argv[4:6] == ["--revision", "pinned-revision"]
-if remote.name.endswith("00002-of-00002.gguf"):
+sources = {sources!r}
+if remote.parts[0] == "ngram" and os.getenv("MOESHIFT_TEST_HF_FALLBACK"):
     sys.exit(1)
 out = Path(sys.argv[-1]) / remote
 out.parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(Path({str(self.source)!r}) / remote.name, out)
+shutil.copyfile(Path({str(self.source)!r}) / sources[str(remote)], out)
 print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
 """)
         fake.chmod(0o755)
-        body = (self.source / Path(preset.files[1][0]).name).read_bytes()
-        response = BytesIO(body)
-        response.status = 200
-        with patch("shutil.which", return_value=str(fake)), \
-             patch("onboarding.urlopen", return_value=response) as request, patch("onboarding.choose", return_value=0), \
-             patch("onboarding.transfer_status", wraps=setup.transfer_status) as progress:
-            setup.download(preset, managed)
-        self.assertTrue(any(call.args[0] == 4100 for call in progress.call_args_list))
-        self.assertIn(f"/resolve/{preset.revision}/", request.call_args.args[0].full_url)
-        self.assertIn("ETA", self.log.getvalue())
-        for remote, _ in preset.files:
-            self.assertEqual((managed / Path(remote).name).read_bytes(), (self.source / Path(remote).name).read_bytes())
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                folder = managed / str(fallback)
+                folder.mkdir()
+                response = BytesIO((self.source / preset.local_name(1)).read_bytes())
+                response.status = 200
+                with patch.dict(os.environ, MOESHIFT_TEST_HF_FALLBACK="1" if fallback else ""), \
+                     patch("shutil.which", return_value=str(fake)), \
+                     patch("onboarding.urlopen", return_value=response) as request, \
+                     patch("onboarding.choose", return_value=0), \
+                     patch("onboarding.transfer_status", wraps=setup.transfer_status) as progress:
+                    setup.download(preset, folder)
+                self.assertTrue(any(call.args[0] == 4100 for call in progress.call_args_list))
+                if fallback:
+                    self.assertIn(f"/resolve/{preset.revision}/{preset.files[1][0]}?download=true",
+                                  request.call_args.args[0].full_url)
+                else:
+                    request.assert_not_called()
+                self.assertIn("ETA", self.log.getvalue())
+                for i in range(len(preset.files)):
+                    name = preset.local_name(i)
+                    self.assertEqual((folder / name).read_bytes(), (self.source / name).read_bytes())
 
     def test_temporary_hf_install_failure_cleanup(self):
         preset = self.fixture(-1)

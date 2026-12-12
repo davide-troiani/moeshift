@@ -43,16 +43,22 @@ class Preset:
     total_gb: int
     template: str | None = None
     revision: str = "main"
+    shard_names: tuple[str, ...] = ()
+
+    def local_name(self, index: int) -> str:
+        return self.shard_names[index] if self.shard_names else Path(self.files[index][0]).name
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "moeshift.json"
-QWEN4 = "Qwen4-35B-A3B-UD-Q4_K_M"
+QWEN4 = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS"
 FLASH = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"
 PRESETS = (
-    Preset("qwen4-35b-a3b-q4-k-m", "UD-Q4_K_M",
-           "unsloth/Qwen4-35B-A3B-GGUF", "qwen4exp",
-           ((f"UD-Q4_K_M/{QWEN4}-00001-of-00002.gguf", 23_664_328_800),
-            (f"UD-Q4_K_M/{QWEN4}-00002-of-00002.gguf", 11_520_258_240)), 20_703_084_544, 56),
+    Preset("qwen4-35b-a3b-rco-gsq-iq3-xxs", "IQ3_XXS",
+           "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "qwen4exp",
+           ((f"{QWEN4}-00001-of-00002.gguf", 15_537_914_144),
+            ("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696)), 12_561_940_480, 70,
+           revision="5ad37d0645bfce69cab202c1077fad1243e25bed",
+           shard_names=(f"{QWEN4}-00001-of-00002.gguf", f"{QWEN4}-00002-of-00002.gguf")),
     Preset("qwen-3.8-flash-next-rco-gsq-iq3-xxs", "IQ3_XXS",
            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "qwen4exp",
            ((f"IQ3_XXS/{FLASH}-00001-of-00002.gguf", 47_039_860_096),
@@ -159,7 +165,9 @@ def pasted_paths(line):
 
 
 def local_files(preset, folder, found=None):
-    expected = [Path(remote).name for remote, _ in preset.files]
+    expected = [preset.local_name(i) for i in range(len(preset.files))]
+    remotes = [Path(remote) for remote, _ in preset.files]
+    accepted = set(expected) | {remote.name for remote in remotes}
     found = dict(found or {})
     print("Drop a GGUF or its folder here, or paste its path. Press Return without a path to go back.")
     while len(found) != len(expected):
@@ -169,16 +177,18 @@ def local_files(preset, folder, found=None):
                 return None
             paths = pasted_paths(line)
             for path in paths:
-                if not path.is_dir() and path.name not in expected:
-                    raise ValueError(f"Expected {' or '.join(expected)}.")
-                parent = path if path.is_dir() else path.parent
-                for i, name in enumerate(expected):
-                    candidate = parent / name
-                    if path.is_dir() and not candidate.is_file():
-                        candidate = parent / preset.files[i][0]
-                    if name not in found and candidate.is_file():
-                        validate_shard(candidate, preset, i)
-                        found[name] = candidate
+                is_folder = path.is_dir()
+                if not is_folder and path.name not in accepted:
+                    raise ValueError(f"Expected {' or '.join(sorted(accepted))}.")
+                parent = path if is_folder else path.parent
+                for i, (name, remote) in enumerate(zip(expected, remotes)):
+                    if name in found:
+                        continue
+                    for candidate in (parent / name, parent / remote, parent / remote.name):
+                        if candidate.is_file():
+                            validate_shard(candidate, preset, i)
+                            found[name] = candidate
+                            break
         except (OSError, ValueError) as exc:
             print(exc)
         missing = [name for name in expected if name not in found]
@@ -188,14 +198,14 @@ def local_files(preset, folder, found=None):
     print("Using your GGUF files in place. Keep these paths available:")
     for path in paths:
         print(f"  {path}")
-    if len({path.parent for path in paths}) == 1:
+    if len({path.parent for path in paths}) == 1 and [path.name for path in paths] == expected:
         return paths[0]
     # The native loader expects adjacent shard names. Give it links, not copies.
     digest = hashlib.sha256(os.fsencode("\0".join(map(str, paths)))).hexdigest()[:16]
     links = folder / f"sources-{digest}"
     links.mkdir(exist_ok=True)
-    for path in paths:
-        link = links / path.name
+    for name, path in zip(expected, paths):
+        link = links / name
         if not link.is_symlink():
             link.symlink_to(path)
         elif link.readlink() != path:
@@ -301,9 +311,9 @@ def hf_download(hf, repo, remote, stage, size, revision):
 
 
 def download(preset, folder):
-    pending = [(i, remote, size) for i, (remote, size) in enumerate(preset.files)
-               if not (folder / Path(remote).name).exists()]
-    parts = {i: (folder / Path(remote).name).with_suffix(".gguf.part") for i, remote, _ in pending}
+    pending = [(i, folder / preset.local_name(i), remote, size) for i, (remote, size) in enumerate(preset.files)
+               if not (folder / preset.local_name(i)).exists()]
+    parts = {i: target.with_suffix(".gguf.part") for i, target, _, _ in pending}
     hf = shutil.which("hf")
     # Install outside the Homebrew environment, clean up on both success and failure.
     with tempfile.TemporaryDirectory(prefix="moeshift-hf-") as tmp:
@@ -319,8 +329,8 @@ def download(preset, folder):
                     if choose("Could not install hf.", ["Continue with HTTPS", "Exit"]) == 1:
                         raise SystemExit(1)
         needed = 0 if (folder / "experts").exists() else preset.expert_bytes
-        for i, remote, size in pending:
-            stage = folder / ".hf" / Path(remote).name
+        for i, target, remote, size in pending:
+            stage = folder / ".hf" / target.name
             if parts[i].exists():
                 retained = parts[i].stat().st_size
             elif hf and stage.exists():
@@ -332,8 +342,7 @@ def download(preset, folder):
                 retained = 0
             needed += size - retained if retained <= size else size
         check_space(folder, needed)
-        for i, remote, size in pending:
-            target = folder / Path(remote).name
+        for i, target, remote, size in pending:
             print(f"Downloading {target.name}", flush=True)
             if hf and not parts[i].exists():
                 stage = folder / ".hf" / target.name
@@ -353,7 +362,7 @@ def download(preset, folder):
                     raise SystemExit(1)
                 hf = None
                 # hf and HTTPS partials have different formats. Retain the hf cache for a later retry.
-                check_space(folder, sum(s for _, r, s in pending if not (folder / Path(r).name).exists())
+                check_space(folder, sum(s for _, path, _, s in pending if not path.exists())
                             + (0 if (folder / "experts").exists() else preset.expert_bytes))
             direct_download(f"https://huggingface.co/{preset.repo}/resolve/{preset.revision}/{remote}?download=true",
                             target, size, lambda part: validate_shard(part, preset, i))
@@ -446,7 +455,7 @@ def save_config(path, config, original):
 def select_source(preset, folder, online):
     heading("02 / 03    Model files")
     print(f"Library   {folder}\nSource    https://huggingface.co/{preset.repo}")
-    managed = [folder / Path(remote).name for remote, _ in preset.files]
+    managed = [folder / preset.local_name(i) for i in range(len(preset.files))]
     found = {}
     conflicts = []
     for i, path in enumerate(managed):

@@ -6,7 +6,8 @@ Keep your normal working conditions: other apps, battery operation, Low Power
 Mode and different Mac models are all useful contexts. Describe them manually
 in the issue. The runner collects no system or personal information.
 
-For the main README's measurements, see [Qwen4 on Apple Silicon](#qwen4-on-apple-silicon).
+For the [Qwen4 measurements](../README.md#tests-and-benchmarks), see the
+[GSQ-RCO IQ3_XXS setup](../configs/README.md#qwen4-gsq-rco-iq3_xxs).
 
 ## Run the benchmark
 

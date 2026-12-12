@@ -6,7 +6,7 @@ available as a standalone config.
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
-| `qwen4-35b-a3b-q4-k-m` | 256 | 6 |
+| `qwen4-35b-a3b-rco-gsq-iq3-xxs` | 256 | 6 |
 | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` | 512 | 24 |
 | `inkling-2-mini` | 128 | 6 |
 
@@ -52,8 +52,12 @@ below to configure a model outside the wizard.
 
    | Tested model | GGUF downloads |
    |---|---|
-   | unsloth/Qwen4-35B-A3B-GGUF · UD-Q4_K_M | [Shard 1](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf?download=true) |
+   | ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1][qwen4-model] and [BF16 n-gram table][qwen4-ngram] |
    | ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF · IQ3_XXS | [Shard 1](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true) and [shard 2](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/main/IQ3_XXS/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf?download=true) |
+
+   For Qwen4, name the BF16 table `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`
+   and put it next to shard 1. The setup wizard handles this naming when it
+   downloads the files or uses a local copy.
 
 2. Prepare and verify the experts. For a Homebrew install, the example below
    assumes the Qwen4 GGUF shards are in Downloads. Adjust `MODEL` for your file
@@ -61,8 +65,8 @@ below to configure a model outside the wizard.
    directory. Keep both the GGUF and the prepared files.
 
    ```sh
-   MODEL="$HOME/Downloads/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
-   EXPERTS="$HOME/.moeshift/models/qwen4-35b-a3b-q4-k-m/experts"
+   MODEL="$HOME/Downloads/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+   EXPERTS="$HOME/.moeshift/models/qwen4-35b-a3b-rco-gsq-iq3-xxs/experts"
    PREFIX="$(brew --prefix moeshift)"
    TOOL="$PREFIX/share/moeshift/tools/moe/experts.py"
    "$PREFIX/libexec/bin/python" "$TOOL" extract --model "$MODEL" --out-dir "$EXPERTS"
@@ -84,34 +88,23 @@ below to configure a model outside the wizard.
 4. Save the file and run `moeshift`. Use the displayed API URL and the model
    ID in your client. The first inference request loads the model.
 
-## Qwen4 RCO-GSQ IQ3_XXS
+[qwen4-model]: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true
+[qwen4-ngram]: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true
 
-This is the manual profile used for the [Qwen4 benchmarks](../README.md#tests-and-benchmarks).
-Allow 70 GB on the SSD for both GGUF files and the extracted experts.
+## Qwen4 GSQ-RCO IQ3_XXS
 
-1. Install MoEShift with `brew install davide-troiani/moeshift/moeshift`
-   or [build from source](../docs/build.md). You can skip the wizard.
-2. From [ISTA-DASLab's Qwen4 files](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF),
-   download `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` and
-   `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`. Put them in the same directory.
-   Rename the BF16 table to `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf`.
-3. Use the [extraction and verification commands](#manual-setup) in step 2
-   above with `MODEL` pointing to the first IQ3_XXS shard and `EXPERTS`
-   pointing to a new directory for this quantization.
-4. Save a copy of the [configuration template](moeshift.json) as
-   `qwen4-iq3.json`. Keep just the Qwen4 entry under `models`. Change its key
-   and `args.alias` to `qwen4-35b-a3b-rco-gsq-iq3-xxs`. Set `args.model`
-   and `args.moe-experts` to the full paths from step 3. Set `args.threads`
-   to `10`, `env.LLAMA_MOE_PROTECTED_SLOTS` to `14` and
-   `env.LLAMA_MOE_QUIET` to `0` for the benchmark diagnostics.
-5. Run `moeshift --config qwen4-iq3.json` in the directory containing the
-   config. Point your client at `http://127.0.0.1:8080/v1` with the model ID
-   from step 4.
+Select Qwen4-35B-A3B GSQ-RCO IQ3_XXS in the wizard or follow the
+[manual setup](#manual-setup). Allow 70 GB on the SSD for both GGUF files and
+the extracted experts.
+
+The [Qwen4 benchmarks](../README.md#tests-and-benchmarks) used this model with
+`args.threads` set to `10`, `env.LLAMA_MOE_PROTECTED_SLOTS` set to `14` and
+`env.LLAMA_MOE_QUIET` set to `0` for diagnostics.
 
 ## Images with Qwen4
 
-Download [the Qwen4-35B-A3B F16 vision projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/mmproj-F16.gguf).
-Add `"mmproj": "/path/to/mmproj-F16.gguf"` to `args` for your existing
+Download [the Qwen4-35B-A3B BF16 vision projector](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/mmproj-Qwen4-35B-A3B-BF16.gguf).
+Add `"mmproj": "/path/to/mmproj-Qwen4-35B-A3B-BF16.gguf"` to `args` for your existing
 Qwen4-35B-A3B model. Keep the existing model ID, GGUF shards and expert
 directory. Relative projector paths resolve from the configuration file.
 MoEShift loads the projector with the model on the first request. The
@@ -123,7 +116,7 @@ server accepts inline images, so the client reads local files or fetches
 remote images before sending them. This example sends a PNG:
 
 ```sh
-python3 - image.png qwen4-35b-a3b-q4-k-m <<'PYTHON' | \
+python3 - image.png qwen4-35b-a3b-rco-gsq-iq3-xxs <<'PYTHON' | \
   curl -sS http://127.0.0.1:8080/v1/chat/completions \
     -H 'Content-Type: application/json' --data-binary @-
 import base64

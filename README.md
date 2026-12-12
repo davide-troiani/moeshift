@@ -1,8 +1,10 @@
 # MoEShift
 
-**Run Qwen4-35B-A3B in under 3.7 GB of RAM on your M-series Mac.**
+**Run LLMs larger than your Mac's memory.**
 
-In our tests, MoEShift was the fastest inference engine that used the least amount of RAM, compared with Strata and Splash.
+MoEShift is an SSD-streaming inference engine for Apple Silicon. It loads models experts on demand, leaving more memory available for your applications.
+
+Run Qwen4-35B-A3B RCO-GSQ IQ3_XXS at **36 tok/s** with just **3.43GB peak RAM** on M5 Pro. In our tests, MoEShift was the fastest inference engine that used the least amount of RAM, compared to Splash.
 
 ![Qwen4-35B-A3B GSQ-RCO IQ3_XXS writing a story about a self-aware coffee machine in OpenCode](assets/moeshift-opencode-demo.gif)
 

@@ -97,6 +97,7 @@ struct ggml_metal_op {
     ggml_metal_encoder_t enc;
     ggml_mem_ranges_t    mem_ranges;
 
+    bool qwen4 = false;
     bool use_fusion;
     bool use_concurrency;
     bool use_capture;
@@ -139,6 +140,8 @@ ggml_metal_op_t ggml_metal_op_init(
 
     return res;
 }
+
+void ggml_metal_op_qwen4(ggml_metal_op_t ctx) { ctx->qwen4 = true; }
 
 void ggml_metal_op_free(ggml_metal_op_t ctx) {
     delete ctx;
@@ -343,6 +346,18 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
     }
 
     switch (node->op) {
+        case GGML_OP_CUSTOM:
+            {
+                GGML_ASSERT(node->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_POOL4);
+                const char * name = "kernel_qwen4_pool4";
+                auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+                if (!pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+                ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[0]), 0);
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[1]), 1);
+                ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 2);
+                ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[1], 1, 1, 128, 1, 1);
+            } break;
         case GGML_OP_CONCAT:
             {
                 n_fuse = ggml_metal_op_concat(ctx, idx);
@@ -942,7 +957,8 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     if (pipeline.cnt) {
         const int n = pipeline.c4 ? ggml_nelements(op)/4 : ggml_nelements(op);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, n, 1, 1, 1, 1, 1);
+        const int threads = ctx->qwen4 && n % 32 == 0 ? 32 : 1;
+        ggml_metal_encoder_dispatch_threadgroups(enc, n/threads, 1, 1, threads, 1, 1);
     } else {
         const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         const int nth = MIN(args.ne00, nth_max);
@@ -1563,7 +1579,8 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),         3);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
+        const int threads = ctx->qwen4 && ne01 % 32 == 0 ? 32 : 1;
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01/threads, ne1, ne02, threads, 1, 1);
     }
 
     return 1;
@@ -2330,7 +2347,7 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + nr1 - 1) / nr1), ((ne01 + nr0 - 1) / nr0), ne12 * ne13, 32, nsg, 1);
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
+        auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op, ctx->qwen4);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3344,7 +3361,8 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
 
     if (pipeline.cnt) {
-        ggml_metal_encoder_dispatch_threadgroups(enc, args.ne0, ggml_nrows(op), 1, 1, 1, 1);
+        const int threads = ctx->qwen4 && args.ne0 % 32 == 0 ? 32 : 1;
+        ggml_metal_encoder_dispatch_threadgroups(enc, args.ne0/threads, ggml_nrows(op), 1, threads, 1, 1);
     } else {
         const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4367,6 +4385,16 @@ int ggml_metal_op_argsort(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
+    if (ctx->qwen4 && ne00 == 256 && ggml_nrows(op) == 1 && op->op_params[0] == GGML_SORT_ORDER_DESC) {
+        const char * name = "kernel_qwen4_router_sort";
+        auto sort = ggml_metal_library_get_pipeline(lib, name);
+        if (!sort.pipeline) sort = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        ggml_metal_encoder_set_pipeline(enc, sort);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 0);
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 256, 1, 1);
+        return 1;
+    }
     auto pipeline = ggml_metal_library_get_pipeline_argsort(lib, op);
 
     // bitonic sort requires the number of elements to be power of 2

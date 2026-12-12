@@ -22,7 +22,7 @@ protected tier. The CLI override is `--moe-protected-slots N`.
 ## Slot ownership
 
 Each enabled layer or loop visit budgets **15 recent slots** (12 decode + 3
-prefetch). Qwen4 and Inkling add **6 protected slots**. Flash Next
+prefetch). The Qwen4 and Inkling presets add **6 protected slots**. Flash Next
 adds **24 protected slots**. Recent and protected are logical groups. Promotion
 and demotion change metadata without moving expert weights or tensor addresses.
 
@@ -40,6 +40,11 @@ and demotion change metadata without moving expert weights or tensor addresses.
 Prefetch uses the same slot policy. Pending reads pin their slots until
 publication. Phase changes synchronize readers and GPU work before invalidating
 mappings and score history.
+
+During [Qwen4-35B-A3B decode](../architecture.md#residentmissing-overlap),
+lookahead ranks eight candidates for the next layer and skips cached experts
+before applying the read limit. This can increase SSD traffic without adding
+slots or changing the router's selection.
 
 With the Inkling 2 Mini preset, 48 visits use 24 decode windows. Each block
 inside the loop uses a single window with 45 recent and 18 protected slots.

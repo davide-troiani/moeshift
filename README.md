@@ -41,23 +41,26 @@ Configure your coding agent or API client with the OpenAI-compatible base URL
 
 ## Tests and benchmarks
 
-### Qwen4-35B-A3B on M4 Pro
+### Qwen4-35B-A3B
 
-The UD-Q4_K_M model ran on a Mac mini with 24 GB of unified memory, using SSD
-streaming, 256 prefill slots and MTP disabled.
+Both Macs had 24 GB of unified memory and used SSD streaming with 256 prefill
+slots, prompt caching off and MTP disabled. During generation, [Metal runs
+cached experts while the SSD supplies missing weights](docs/architecture.md#residentmissing-overlap).
 
-| Measurement | Short prompt | Long prompt |
-|---|---:|---:|
-| Input tokens | 83 | 6,071 |
-| Total RAM occupied | **3.5GB** | **3.7GB** |
-| Prompt processing | - | **339.63 tok/s** |
-| Text generation | **20.00 tok/s** | **19.08 tok/s** |
-| Wall time for a 512-token reply | 27.35 s | 47.65 s |
+| Mac | Quantization | Input / output tokens | Prefill (tok/s) | Decode (tok/s) |
+|---|---|---:|---:|---:|
+| M4 Pro Mac mini | UD-Q4_K_M | 83 / 512 | — | 20.00 |
+| M4 Pro Mac mini | UD-Q4_K_M | 6,071 / 512 | 339.63 | 19.08 |
+| M5 Pro | GSQ-RCO IQ3_XXS | 6,071 / 256 | 614.94–758.72 | 18.27–35.34 |
 
-Each column shows the median of three runs after one warmup, with prompt caching
-disabled. [Benchmark protocol](benchmarks/README.md)
+**M4 Pro** results are medians of three runs after one warmup. The short and
+long requests took 27.35 s and 47.65 s and used 3.5 GB and 3.7 GB of RAM.
 
-Read independent benchmarks [here](https://github.com/davide-troiani/moeshift/issues).
+**M5 Pro** results span two runs with Q8_0 KV, GPU keepalive and 48
+[protected slots](docs/les/protected-decode-cache.md) per layer. Both runs
+produced identical text. The worker's sampled peak footprint was 5.15–5.30 GB.
+
+[Benchmark protocol](benchmarks/README.md) · [Community results](https://github.com/davide-troiani/moeshift/issues)
 
 ## Configuration
 

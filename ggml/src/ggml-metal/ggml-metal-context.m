@@ -54,6 +54,10 @@ struct ggml_metal {
 
     id<MTLCaptureScope> capture_scope;
 
+    id<MTLBuffer> router;
+    id<MTLSharedEvent> mapped;
+    uint64_t router_value;
+
     // command buffer state
     int n_cb;           // number of extra threads used to submit the command buffers
     int n_nodes_0;      // number of nodes submitted by the main thread
@@ -205,6 +209,8 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     [ctx->cmd_bufs_ext removeAllObjects];
     [ctx->cmd_bufs_ext release];
+    [ctx->router release];
+    [ctx->mapped release];
 
     if (ctx->pipelines_ext) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
@@ -437,6 +443,155 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+static bool is_decode_map(const struct ggml_tensor * t) {
+    return (t->op == GGML_OP_MAP_CUSTOM1 || t->op == GGML_OP_MAP_CUSTOM2) &&
+           t->op_params[GGML_MOE_SLOT_MARKER_PARAM] == GGML_MOE_SLOT_MARKER &&
+           t->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_MOE_PIPELINE;
+}
+
+static int next_decode_map(struct ggml_cgraph * gf, int from) {
+    for (int i = from; i < gf->n_nodes; ++i) {
+        if (is_decode_map(gf->nodes[i])) return i;
+    }
+    return gf->n_nodes;
+}
+
+static int next_missing(struct ggml_cgraph * gf, int from, int end) {
+    for (int i = from; i < end; ++i) {
+        struct ggml_tensor * t = gf->nodes[i];
+        if (t->op == GGML_OP_MUL_MAT_ID && t->op_params[GGML_MOE_PHASE_PARAM] == GGML_MOE_PHASE_MISSING) return i;
+    }
+    return end;
+}
+
+static id<MTLCommandBuffer> encode_range(ggml_metal_t ctx, struct ggml_cgraph * gf, int first, int end, bool ahead) {
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    id<MTLCommandBuffer> cmd = [queue commandBufferWithUnretainedReferences];
+    if (first > 0 && is_decode_map(gf->nodes[first-1])) {
+        [cmd encodeWaitForEvent:ctx->mapped value:ctx->router_value];
+    }
+    const int missing = next_missing(gf, first, end);
+    if (missing < end) {
+        uint64_t value = 0;
+        void * ticket = les_io_lookup(gf->nodes[missing]->src[0]->data, &value);
+        if (ticket) les_io_encode_wait(ticket, value + ahead, cmd);
+    }
+    ggml_metal_op_t ops = ggml_metal_op_init(ctx->dev, cmd, gf, first, end, ctx->use_fusion,
+            ctx->use_concurrency, ctx->capture_compute, ctx->debug_graph, ctx->debug_fusion);
+    ggml_metal_op_qwen4(ops);
+    for (int i = 0; i < ggml_metal_op_n_nodes(ops);) {
+        const int n = ggml_metal_op_encode(ops, i);
+        GGML_ASSERT(n > 0);
+        i += n;
+    }
+    ggml_metal_op_free(ops);
+    return cmd;
+}
+
+// Prepare the shared and resident work while the previous router runs.
+// Only the small ID mapping needs the router result on the CPU.
+static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf, int map) {
+    @autoreleasepool {
+        if (!ctx->router) {
+            id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+            ctx->router = [device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            if (ctx->router) ctx->mapped = [device newSharedEvent];
+        }
+        if (!ctx->router || !ctx->mapped) {
+            GGML_LOG_ERROR("%s: failed to allocate router synchronization resources\n", __func__);
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        const char * name = "kernel_qwen4_publish";
+        struct ggml_metal_pipeline_with_params pub = ggml_metal_library_get_pipeline(ctx->lib, name);
+        if (!pub.pipeline) pub = ggml_metal_library_compile_pipeline(ctx->lib, name, name, NULL);
+        if (!pub.pipeline) return GGML_STATUS_FAILED;
+        id<MTLCommandBuffer> prev = encode_range(ctx, gf, 0, map, false);
+        while (map < gf->n_nodes) {
+            struct ggml_tensor * t = gf->nodes[map];
+            struct ggml_tensor * src = t->src[0];
+            struct ggml_tensor * pred = t->op == GGML_OP_MAP_CUSTOM2 ? t->src[1] : NULL;
+            uint32_t n = ggml_nelements(src);
+            uint32_t count = n + (pred ? ggml_nelements(pred) : 0);
+            GGML_ASSERT(count <= 64);
+            // One atomic word per ID. The generation and ID are observed together,
+            // so the host never reads the router's temporary graph buffers.
+            uint32_t args[2] = { n, (uint32_t)(++ctx->router_value << 8) };
+            struct ggml_metal_buffer_id mailbox = {ctx->router, 0};
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(prev, false);
+            ggml_metal_encoder_set_pipeline(enc, pub);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(pred ? pred : src), 1);
+            ggml_metal_encoder_set_buffer(enc, mailbox, 2);
+            ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, count, 1, 1);
+            ggml_metal_encoder_end_encoding(enc);
+            ggml_metal_encoder_free(enc);
+            [prev commit];
+            [ctx->cmd_bufs_ext addObject:[prev retain]];
+            const int end = next_decode_map(gf, map + 1);
+            const int split = next_missing(gf, map + 1, end);
+            id<MTLCommandBuffer> ready = encode_range(ctx, gf, map + 1, split, false);
+            [ready commit];
+            [ctx->cmd_bufs_ext addObject:[ready retain]];
+            uint64_t epoch = 0;
+            void * data = split < end ? gf->nodes[split]->src[0]->data : NULL;
+            void * ticket = les_io_lookup(data, &epoch);
+            // A demand read advances its layer's event once. On an all-hit
+            // layer we signal that same value ourselves after mapping the IDs.
+            id<MTLCommandBuffer> late = ticket ? encode_range(ctx, gf, split, end, true) : nil;
+            const int64_t start = ggml_time_us();
+            int32_t ids[64];
+            uint32_t * words = ctx->router.contents;
+            for (int j = 0; j < (int) count;) {
+                uint32_t word = __atomic_load_n(words + j, __ATOMIC_ACQUIRE);
+                if ((word & ~255u) == args[1]) {
+                    ids[j++] = word & 255;
+                    continue;
+                }
+                if (ggml_time_us() - start > 3000) {
+                    [prev waitUntilCompleted];
+                    if (prev.status != MTLCommandBufferStatusCompleted ||
+                            (__atomic_load_n(words + j, __ATOMIC_ACQUIRE) & ~255u) != args[1]) {
+                        GGML_LOG_ERROR("%s: failed to read router IDs, Metal status %d\n", __func__, (int) prev.status);
+                        memset(t->data, 0, ggml_nbytes(t));
+                        ctx->mapped.signaledValue = ctx->router_value;
+                        ctx->cmd_buf_last = ready;
+                        ctx->has_error = true;
+                        return GGML_STATUS_FAILED;
+                    }
+                }
+            }
+            struct ggml_tensor input = *src;
+            input.buffer = NULL;
+            input.data = ids;
+            if (t->op == GGML_OP_MAP_CUSTOM1) {
+                struct ggml_map_custom1_op_params p;
+                memcpy(&p, t->op_params, sizeof(p));
+                p.fun(t, &input, 0, 1, p.userdata);
+            } else {
+                struct ggml_map_custom2_op_params p;
+                memcpy(&p, t->op_params, sizeof(p));
+                struct ggml_tensor prediction = *pred;
+                prediction.buffer = NULL;
+                prediction.data = ids + n;
+                p.fun(t, &input, &prediction, 0, 1, p.userdata);
+            }
+            ctx->mapped.signaledValue = ctx->router_value;
+            if (ticket) {
+                uint64_t next;
+                les_io_lookup(data, &next);
+                if (epoch == next) les_io_signal(ticket, les_io_begin(ticket));
+            }
+            prev = late ? late : encode_range(ctx, gf, split, end, false);
+            map = end;
+        }
+        [prev commit];
+        [ctx->cmd_bufs_ext addObject:[prev retain]];
+        ctx->cmd_buf_last = prev;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -461,6 +616,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+    const int map = next_decode_map(gf, 0);
+    if (map < gf->n_nodes) return decode_layers(ctx, gf, map);
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
     // the first n_nodes_0 are encoded and submitted for processing directly by the calling thread
@@ -630,6 +788,22 @@ void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     //const int64_t t_start = ggml_time_us();
 
     if (ctx->use_graph_optimize) {
+
+        int map = next_decode_map(gf, 0);
+        if (map < gf->n_nodes) {
+            struct ggml_cgraph head = ggml_graph_view(gf, 0, map);
+            ggml_graph_optimize(&head);
+            while (map < gf->n_nodes) {
+                const int end = next_decode_map(gf, map + 1);
+                const int split = next_missing(gf, map + 1, end);
+                struct ggml_cgraph ready = ggml_graph_view(gf, map + 1, split);
+                struct ggml_cgraph late = ggml_graph_view(gf, split, end);
+                ggml_graph_optimize(&ready);
+                ggml_graph_optimize(&late);
+                map = end;
+            }
+            return;
+        }
 
         // Readiness is an external dependency: the generic memory-only reorder
         // cannot move late kernels into the ready prefix's command buffer.

@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-impl.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -1080,6 +1081,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
     }
 
     switch (op->op) {
+        case GGML_OP_CUSTOM:
+            return op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_POOL4;
+        case GGML_OP_MAP_CUSTOM1:
+        case GGML_OP_MAP_CUSTOM2:
+            return op->op_params[GGML_MOE_SLOT_MARKER_PARAM] == GGML_MOE_SLOT_MARKER &&
+                   op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_MOE_PIPELINE;
         case GGML_OP_SCALE:
         case GGML_OP_FILL:
         case GGML_OP_CLAMP:

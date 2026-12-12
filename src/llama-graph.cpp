@@ -1699,11 +1699,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
         (split_swiglu || split_situ) && loras->empty()) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
-        static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_SLOT_MARKER_PARAM*sizeof(int32_t));
-        static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_SLOT_MARKER_PARAM*sizeof(int32_t));
+        static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
+        static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
         GGML_ASSERT(selected_experts_mm->op == GGML_OP_MAP_CUSTOM1 ||
                     selected_experts_mm->op == GGML_OP_MAP_CUSTOM2);
         selected_experts_mm->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
+        if (arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048 && hparams.n_expert_used == 8) {
+            selected_experts_mm->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
+        }
         auto * scale_up = expert_scales(up_exps_s);
         auto * scale_down = expert_scales(down_exps_s);
         auto phase = [&](ggml_moe_phase ready) {

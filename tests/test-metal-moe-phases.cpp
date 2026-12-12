@@ -5,6 +5,44 @@
 #include <stdexcept>
 #include <vector>
 
+// Feed identical scores, including ties, to the ordinary Metal sort and the
+// single-token router. Reuse the graph to catch stale generations of IDs.
+static void test_qwen4_decode(ggml_backend_t backend) {
+    auto * ctx = ggml_init({1024*1024, nullptr, true});
+    auto * scores = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
+    auto * sorted = ggml_argsort_top_k(ctx, scores, 8);
+    auto * reference = ggml_new_graph(ctx);
+    ggml_build_forward_expand(reference, sorted);
+
+    auto * selected = ggml_argsort_top_k(ctx, scores, 8);
+    auto * mapped = ggml_map_custom2(ctx, selected, selected,
+        [](ggml_tensor * dst, const ggml_tensor * src, const ggml_tensor * pred, int, int, void *) {
+            for (int j = 0; j < 8; ++j) {
+                int32_t id = ((const int32_t *) src->data)[j];
+                ((int32_t *) dst->data)[j] = id == ((const int32_t *) pred->data)[j] ? id : -1;
+            }
+        }, 1, nullptr);
+    mapped->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
+    mapped->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, mapped);
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<float> logits(256);
+    for (int step = 0; step < 8; ++step) {
+        for (int i = 0; i < 256; ++i) logits[i] = float((i*(13+step))%71);
+        ggml_backend_tensor_set(scores, logits.data(), 0, ggml_nbytes(scores));
+        if (ggml_backend_graph_compute(backend, reference) != GGML_STATUS_SUCCESS ||
+                ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Metal router computation failed");
+        int32_t want[8], got[8];
+        ggml_backend_tensor_get(sorted, want, 0, sizeof(want));
+        ggml_backend_tensor_get(mapped, got, 0, sizeof(got));
+        for (int i = 0; i < 8; ++i) if (want[i] != got[i]) throw std::runtime_error("router order changed");
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_backend_load_all();
     auto backend = ggml_backend_init_by_name("MTL0", nullptr);
@@ -57,5 +95,6 @@ int main() {
         ggml_backend_buffer_free(buffer);
         ggml_free(ctx);
     }
+    test_qwen4_decode(backend);
     ggml_backend_free(backend);
 }

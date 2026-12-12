@@ -158,8 +158,13 @@ from replacement while it is needed.
 ### Resident/missing overlap
 
 The optimized single-token decode graph separates selected experts into
-resident and missing work. It requires Metal placement and a supported expert
-operation layout; other graph shapes use the ordinary expert execution path.
+resident and missing work on Metal. Other graph shapes use ordinary expert
+execution.
+
+On Qwen4-35B-A3B, Metal publishes the eight selected IDs in shared memory.
+The CPU polls for those IDs, maps them to slots and signals the queued
+resident work. Dispatch workers read missing weights directly into their slots.
+Only the missing phase waits for the last reader. Polling can increase CPU use.
 
 ```mermaid
 sequenceDiagram
@@ -193,9 +198,10 @@ The phase vocabulary is shared across scheduling and execution:
 | `RESIDENT` | Compute selected experts whose weights are already available. |
 | `MISSING` | Compute the remaining selected experts after their reads complete. |
 
-Overlap reduces exposed I/O latency when resident computation is sufficient to
-cover some reads. It does not eliminate SSD latency or guarantee that every
-missing-expert read is hidden.
+Qwen4-35B-A3B also reads independent PLE embedding pages concurrently within
+the existing cache budget. During single-token decode, Metal pools four Q8_0
+indexer keys in one pass and the graph reads single-row recurrent state
+directly when no reset or copy is needed.
 
 ## 6. Expert caches and phase transitions
 

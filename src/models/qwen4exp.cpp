@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include "llama-moe-tensor-loader.h"
 #include "llama-moe-slot.h"
 #include "llama-impl.h"
@@ -290,6 +291,9 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_proje
     auto * first = ggml_view_2d(ctx0, projected, n_first, projected->ne[1], projected->nb[1], 0);
     auto * second = ggml_view_2d(ctx0, projected, n_second, projected->ne[1], projected->nb[1],
                                 n_first * projected->nb[0]);
+    if (use_35b_decode()) {
+        return { first, second };
+    }
     return { ggml_cont(ctx0, first), ggml_cont(ctx0, second) };
 }
 
@@ -310,8 +314,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [hc_dim] gamma
     // the converter folded each gamma to (1 + w)
     ggml_tensor * xn = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
-    xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
-    xn = ggml_mul(ctx0, xn, w_norm);
+    const bool decode = use_35b_decode();
+    if (decode) {
+        xn = ggml_mul(ctx0, xn, ggml_reshape_2d(ctx0, w_norm, n_embd, hc));
+        xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+    } else {
+        xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+        xn = ggml_mul(ctx0, xn, w_norm);
+    }
     cb(xn, "hc_norm", il);
 
     ggml_tensor * lo;
@@ -332,7 +342,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     // collapse the streams by their mean
     ggml_tensor * mixed = ggml_view_2d(ctx0, gated, n_embd, nt,
             ggml_row_size(gated->type, n_embd) * hc, 0);
-    mixed = ggml_cont(ctx0, mixed);
+    if (!decode) mixed = ggml_cont(ctx0, mixed);
     for (int64_t c = 1; c < hc; ++c) {
         ggml_tensor * s = ggml_view_2d(ctx0, gated, n_embd, nt,
                 ggml_row_size(gated->type, n_embd) * hc,
@@ -386,6 +396,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
     cb(inpL, "model.input_embed", -1);
 
     auto * inp = build_inp_mem_hybrid();
+    if (use_35b_decode()) {
+        // Direct recurrent views can remove the last gather. Keep its input allocated on graph reuse.
+        ggml_build_forward_expand(gf, inp->get_recr()->s_copy);
+    }
 
     // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
     // the indexer cache inside it is absent when the GGUF has no indexer tensors
@@ -453,7 +467,9 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
             il + 1 < n_main && model.layers[il + 1].ffn_gate_inp != nullptr) {
             ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, cur);
             cb(prefetch_router_logits, "prefetch_router_logits", il);
-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
+            // The slot manager skips cached candidates before applying the read budget.
+            const int depth = use_35b_decode() ? 8 : moe_slots->lookahead_prefetch_depth();
+            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, depth));
             cb(lookahead_next, "prefetch_topk", il);
             ggml_build_forward_expand(gf, lookahead_next);
         }
@@ -704,18 +720,39 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
     k_all = ggml_view_3d(ctx0, k_all, idx_dim, n_kv, n_stream, k_all->nb[2], k_all->nb[3], 0);
 
     // gathers per stream: blk_cells row s indexes stream s's own cells
-    ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
-    members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
-
-    // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
     ggml_tensor * pooled = nullptr;
-    for (int64_t i = 0; i < r; ++i) {
-        ggml_tensor * slice = ggml_cont(ctx0,
-                ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
-                        members->nb[2], members->nb[3], i*members->nb[1]));
-        pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+    if (use_35b_decode() && n_stream == 1 && idx_dim == 128 && r == 4 &&
+            k_all->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(k_all)) {
+        ggml_tensor * inputs[] = { k_all, inp->blk_cells };
+        pooled = ggml_custom_4d(ctx0, GGML_TYPE_F32, idx_dim, n_blocks, 1, 1, inputs, 2,
+                [](ggml_tensor * dst, int, int, void *) {
+                    const ggml_tensor * k = dst->src[0];
+                    const int32_t * cells = (const int32_t *) dst->src[1]->data;
+                    const auto decode = ggml_get_type_traits(k->type)->to_float;
+                    for (int64_t b = 0; b < dst->ne[1]; ++b) {
+                        auto * out = (float *) dst->data + b*128;
+                        float row[128];
+                        for (int i = 0; i < 4; ++i) {
+                            decode((const char *) k->data + cells[b*4+i]*k->nb[1], row, 128);
+                            for (int j = 0; j < 128; ++j) out[j] = i == 0 ? row[j] : out[j] + row[j];
+                        }
+                        for (int j = 0; j < 128; ++j) out[j] *= 0.25f;
+                    }
+                }, 1, nullptr);
+        pooled->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_POOL4;
+    } else {
+        ggml_tensor * members = ggml_get_rows(ctx0, k_all, inp->blk_cells);
+        members = ggml_reshape_4d(ctx0, members, idx_dim, r, n_blocks, n_stream);
+
+        // mean over the block members; r is small, so summing slices beats a transpose plus sum_rows
+        for (int64_t i = 0; i < r; ++i) {
+            ggml_tensor * slice = ggml_cont(ctx0,
+                    ggml_view_3d(ctx0, members, idx_dim, n_blocks, n_stream,
+                            members->nb[2], members->nb[3], i*members->nb[1]));
+            pooled = pooled ? ggml_add(ctx0, pooled, slice) : slice;
+        }
+        pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
     }
-    pooled = ggml_scale(ctx0, pooled, 1.0f/(float) r);
     cb(pooled, "indexer_k_pooled", il);
 
     // rope wants [n_dims, n_head, n_tokens]: lay every stream's blocks flat, split after.
@@ -1001,7 +1038,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
             conv_kernel_size - 1, conv_channels, il);
 
-    ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    const bool direct = use_35b_decode() && n_seqs == 1 && ssm_states_all->ne[1] == 1 &&
+            mctx_cur->get_rs_z() < 0 && mctx_cur->get_head() == 0;
+    ggml_tensor * state = direct ? ssm_states_all : build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
@@ -1190,7 +1229,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     auto it = rs_rows.find(conv_states_all);
     if (it == rs_rows.end()) {
-        it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        const bool direct = use_35b_decode() && n_seqs == 1 && conv_states_all->ne[1] == 1 &&
+                mctx_cur->get_rs_z() < 0 && kv_head == 0;
+        it = rs_rows.emplace(conv_states_all, direct ? conv_states_all : build_rs(inp, conv_states_all, row_total, n_seqs)).first;
     }
     ggml_tensor * rows = it->second;
 

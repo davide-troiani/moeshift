@@ -12,6 +12,9 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 struct llama_ssd_rows::impl {
     static constexpr size_t page_size = 16384;
@@ -28,10 +31,11 @@ struct llama_ssd_rows::impl {
 
     ~impl() { if (fd >= 0) close(fd); }
 
-    const page & get(uint64_t pos) {
+    page & reserve(uint64_t pos, bool & miss) {
         const uint64_t aligned = pos / page_size * page_size;
         auto found = pages.find(aligned);
         if (found != pages.end()) {
+            miss = false;
             lru.splice(lru.begin(), lru, found->second);
             return *lru.begin();
         }
@@ -44,21 +48,75 @@ struct llama_ssd_rows::impl {
         }
         auto & p = lru.front();
         p.offset = aligned;
-        const size_t size = std::min<uint64_t>(page_size, file_size - aligned);
-        size_t done = 0;
-        while (done < size) {
-            ssize_t n = pread(fd, p.data.data() + done, size - done, aligned + done);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) {
-                lru.pop_front();
-                throw std::runtime_error("PLE SSD read failed or file was truncated");
-            }
-            done += size_t(n);
-            reads += uint64_t(n);
-        }
         pages.emplace(aligned, lru.begin());
+        miss = true;
         return p;
     }
+
+    size_t load(page & p) const {
+        const size_t size = std::min<uint64_t>(page_size, file_size - p.offset);
+        size_t done = 0;
+        while (done < size) {
+            ssize_t n = pread(fd, p.data.data() + done, size - done, p.offset + done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return 0;
+            done += size_t(n);
+        }
+        return done;
+    }
+
+    void finish(page & p, size_t bytes) {
+        if (!bytes) {
+            auto it = pages.find(p.offset);
+            lru.erase(it->second);
+            pages.erase(it);
+            throw std::runtime_error("PLE SSD read failed or file was truncated");
+        }
+        reads += bytes;
+    }
+
+    const page & get(uint64_t pos) {
+        bool miss;
+        auto & p = reserve(pos, miss);
+        if (miss) finish(p, load(p));
+        return p;
+    }
+
+#ifdef __APPLE__
+    // At most two pages per row. The mutex and the batch bound keep every
+    // reserved page in the LRU until all the disjoint reads have finished.
+    void gather(const int32_t * ids, size_t count) {
+        struct batch {
+            impl * reader;
+            page * targets[32];
+            size_t sizes[32];
+        } work{this, {}, {}};
+        size_t n = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t start = offset + uint64_t(ids[i])*row_bytes;
+            for (uint64_t pos = start; pos < start + row_bytes;) {
+                bool miss;
+                auto & p = reserve(pos, miss);
+                if (miss) work.targets[n++] = &p;
+                pos = p.offset + page_size;
+            }
+        }
+        if (!n) return;
+        dispatch_apply_f(n, DISPATCH_APPLY_AUTO, &work, [](void * ctx, size_t i) {
+            auto & b = *static_cast<batch *>(ctx);
+            b.sizes[i] = b.reader->load(*b.targets[i]);
+        });
+        for (size_t i = 0; i < n; ++i) {
+            if (!work.sizes[i]) {
+                // Never expose partially filled pages to a later request.
+                pages.clear();
+                lru.clear();
+                throw std::runtime_error("PLE SSD read failed or file was truncated");
+            }
+            reads += work.sizes[i];
+        }
+    }
+#endif
 };
 
 llama_ssd_rows::llama_ssd_rows(int fd, uint64_t offset, ggml_type type, int64_t columns,
@@ -100,6 +158,11 @@ void llama_ssd_rows::read_rows(const int32_t * ids, size_t count, float * output
     std::lock_guard<std::mutex> lock(p.mutex);
     std::vector<uint8_t> row(p.row_bytes);
     for (size_t i = 0; i < count; ++i) {
+#ifdef __APPLE__
+        if (p.capacity >= 32 && p.row_bytes <= impl::page_size && i % 16 == 0) {
+            p.gather(ids + i, std::min<size_t>(16, count - i));
+        }
+#endif
         const uint64_t pos = p.offset + uint64_t(ids[i])*p.row_bytes;
         size_t done = 0;
         while (done < p.row_bytes) {

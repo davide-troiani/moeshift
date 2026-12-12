@@ -1107,7 +1107,7 @@ kernel void kernel_unary_impl(
     int i0;
 
     if (FC_CNT) {
-        i0 = tgpig.x;
+        i0 = tgpig.x*ntg.x + tpitg.x;
 
         src0_ptr = (device const T0 *) (src0);
         dst_ptr  = (device       T  *) (dst);
@@ -1298,8 +1298,9 @@ kernel void kernel_bin_fuse_impl(
 
     if (FC_RB) {
         // row broadcast
-        const uint i0 = tgpig.y*args.ne00 + tgpig.x;
-        const uint i1 = FC_CB ? tgpig.x%args.ne10 : tgpig.x;
+        const uint col = tgpig.x*ntg.x + tpitg.x;
+        const uint i0 = tgpig.y*args.ne00 + col;
+        const uint i1 = FC_CB ? col%args.ne10 : col;
 
         device const T0 * src0_row = (device const T0 *) (src0);
         device       T  * dst_row  = (device       T  *) (dst);
@@ -2221,7 +2222,7 @@ kernel void kernel_ssm_conv_f32_f32(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-    const int64_t ir = tgpig.x;
+    const int64_t ir = tgpig.x*ntg.x + tpitg.x;
     const int64_t i2 = tgpig.y;
     const int64_t i3 = tgpig.z;
 
@@ -2252,7 +2253,7 @@ kernel void kernel_ssm_conv_f32_f32_4(
         uint3 tgpig[[threadgroup_position_in_grid]],
         uint3 tpitg[[thread_position_in_threadgroup]],
         uint3   ntg[[threads_per_threadgroup]]) {
-    const int64_t ir = tgpig.x;
+    const int64_t ir = tgpig.x*ntg.x + tpitg.x;
     const int64_t i2 = tgpig.y;
     const int64_t i3 = tgpig.z;
 
@@ -11132,3 +11133,63 @@ kernel void kernel_count_equal(
 typedef decltype(kernel_count_equal<int32_t>) kernel_count_equal_t;
 
 template [[host_name("kernel_count_equal_i32")]] kernel kernel_count_equal_t kernel_count_equal<int32_t>;
+
+// Descending bitonic sort with exactly the same compare-exchanges as argsort.
+// Only the cross-SIMD columns need threadgroup memory and barriers.
+kernel void kernel_qwen4_router_sort(
+        device const float * src,
+        device       int   * dst,
+        ushort col [[thread_index_in_threadgroup]]) {
+    threadgroup float values[256];
+    threadgroup ushort ids[256];
+    ushort id = col;
+    float value = src[id];
+    for (ushort k = 2; k <= 256; k *= 2) {
+        for (ushort j = k/2; j > 0; j /= 2) {
+            float other;
+            ushort peer;
+            if (j < 32) {
+                other = simd_shuffle_xor(value, j);
+                peer  = simd_shuffle_xor(id, j);
+            } else {
+                values[col] = value;
+                ids[col] = id;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                other = values[col ^ j];
+                peer  = ids[col ^ j];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const bool high = ((col & k) == 0) == ((col & j) == 0);
+            if (high ? value < other : value > other) {
+                value = other;
+                id = peer;
+            }
+        }
+    }
+    dst[col] = id;
+}
+
+kernel void kernel_qwen4_pool4(
+        device const block_q8_0 * keys,
+        device const int        * cells,
+        device       float      * out,
+        uint block [[threadgroup_position_in_grid]],
+        ushort col [[thread_index_in_threadgroup]]) {
+    float sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        device const block_q8_0 & q = keys[cells[4*block+i]*4 + col/32];
+        const float v = float(q.d) * q.qs[col%32];
+        sum += v;
+    }
+    out[block*128 + col] = sum*0.25f;
+}
+
+kernel void kernel_qwen4_publish(
+        device const uint * ids,
+        device const uint * pred,
+        device atomic_uint * words,
+        constant uint * args,
+        ushort col [[thread_index_in_threadgroup]]) {
+    const uint id = col < args[0] ? ids[col] : pred[col-args[0]];
+    atomic_store_explicit(words+col, args[1] | id, memory_order_relaxed);
+}

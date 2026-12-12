@@ -173,6 +173,7 @@ struct lookahead_expert_prefetch {
     std::function<void(int, int, int)> read_fn;
     // 窗口模式下 slot 由窗口 LRU 决定，不由乒乓区算出来 —— 此时传给 read_fn 的
     // slot 用 -1 作哨兵（表示「你按窗口自己挑」）。见 impl 的那个 lambda。
+    bool dispatch_reads = false;
     bool window_mode = false;
     std::atomic<uint64_t> n_hits{0};
     std::atomic<uint64_t> n_armed{0};
@@ -455,6 +456,12 @@ struct lookahead_expert_prefetch {
             };
             if (n_th == 1) {
                 read_one();
+#ifdef __APPLE__
+            } else if (dispatch_reads) {
+                dispatch_apply_f(n_th, DISPATCH_APPLY_AUTO, &read_one, [](void * ctx, size_t) {
+                    (*static_cast<decltype(read_one) *>(ctx))();
+                });
+#endif
             } else {
                 std::vector<std::thread> helpers;
                 helpers.reserve((size_t) n_th);
@@ -852,6 +859,7 @@ install_timing start_demand(
             (int) n_expert, moe_ssd_io_threads(), stride0,
             park_window_enabled() ? "on" : "off");
 
+        lookahead.dispatch_reads = model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048;
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
             [this](int layer, int expert, int slot) {
                 if (slot < 0) {
@@ -937,6 +945,7 @@ install_timing start_demand(
                     if (llm_arch_supports_les(model.arch) && std::getenv("LLAMA_LES_DECODE_BANK") &&
                         prefetch_unified && layer_width[il] == 15 && state.window_width > 15) {
                         state.protected_cache.configure(15, state.window_width, n_expert);
+                        if (lookahead.dispatch_reads) state.decode_pins.assign(n_expert, 0);
                     }
                     n_dec++;
                 }

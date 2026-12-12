@@ -10,6 +10,9 @@ enum ggml_moe_phase {
 enum {
     GGML_MOE_PHASE_PARAM = 1,
     GGML_MOE_SLOT_MARKER_PARAM = 15,
+    GGML_QWEN4_POOL4 = 0x515034,
+    GGML_MOE_PIPELINE_PARAM = 14,
+    GGML_MOE_PIPELINE = 0x51574e,
     GGML_MOE_SLOT_MARKER = 0x4c4553,
 };
 enum {

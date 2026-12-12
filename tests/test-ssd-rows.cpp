@@ -46,16 +46,37 @@ int main() {
             assert(threw);
         }
     }
+    // Exercise parallel gathers across batches, including duplicates and page seams.
+    {
+        constexpr size_t budget = 32*16384;
+        llama_ssd_rows reader(fd, offset, GGML_TYPE_F32, cols, rows, budget);
+        std::vector<int32_t> ids{25, 25, rows-1};
+        for (int i = 0; i < 50; ++i) ids.push_back(25 + 64*i);
+        std::vector<float> out(cols*ids.size());
+        reader.read_rows(ids.data(), ids.size(), out.data());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            for (int j = 0; j < cols; ++j) assert(out[i*cols+j] == src[ids[i]*cols+j]);
+        }
+        assert(reader.cached_bytes() <= budget);
+    }
     // Reject declared payload past EOF; an early EOF after opening must also be detected.
     bool threw=false;
     try{llama_ssd_rows bad(fd,offset,GGML_TYPE_F32,cols,rows+1,32768);}catch(const std::exception&){threw=true;}
     assert(threw);
     {
         llama_ssd_rows reader(fd,offset,GGML_TYPE_F32,cols,rows,32768);
+        llama_ssd_rows batch(fd,offset,GGML_TYPE_F32,cols,rows,32*16384);
         assert(ftruncate(fd,offset+100)==0);
         int32_t id=rows-1;float out[cols];threw=false;
         try{reader.read_rows(&id,1,out);}catch(const std::exception&){threw=true;}
         assert(threw);
+        int32_t ids[] = {25, rows-1};
+        float pair[2*cols];
+        for (int retry = 0; retry < 2; ++retry) {
+            threw = false;
+            try { batch.read_rows(ids, 2, pair); } catch (const std::runtime_error &) { threw = true; }
+            assert(threw && batch.cached_bytes() == 0);
+        }
     }
     // IQ4_NL is the actual PLE format: check nibble order, scales and page seams.
     {

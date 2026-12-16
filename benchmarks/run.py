@@ -35,7 +35,7 @@ def request(port, path, payload=None, timeout=600):
 
 
 @contextmanager
-def server(args):
+def server(args, *, stdout=None):
     # Refuse an existing listener before starting or sending any HTTP request.
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -44,7 +44,7 @@ def server(args):
     if args.config:
         command += ['--config', args.config]
     command += ['--port', str(args.port)]
-    process = subprocess.Popen(command, start_new_session=True)
+    process = subprocess.Popen(command, start_new_session=True, stdout=stdout)
     try:
         deadline = time.monotonic() + 60
         while True:
@@ -58,7 +58,7 @@ def server(args):
             if time.monotonic() >= deadline:
                 raise ValueError('Timed out waiting for MoEShift to become ready.')
             time.sleep(0.1)
-        yield
+        yield process
     finally:
         # The new session contains only our router and its worker.
         try:

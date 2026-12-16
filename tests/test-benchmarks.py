@@ -74,7 +74,12 @@ def fake_server():
     if config.get('mode') == 'exit':
         return
     with http.server.HTTPServer(('127.0.0.1', port), Handler) as server:
-        server.serve_forever(poll_interval=0.05)
+        if config.get('worker'):
+            print('worker ready', flush=True)
+            with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']):
+                server.serve_forever(poll_interval=0.05)
+        else:
+            server.serve_forever(poll_interval=0.05)
 
 
 class BenchmarkTest(unittest.TestCase):
@@ -104,6 +109,31 @@ class BenchmarkTest(unittest.TestCase):
 
     def read_events(self):
         return [json.loads(line) for line in self.events.read_text().splitlines()]
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS process accounting')
+    def test_qwen4_memory(self):
+        for mode in ('ok', 'cached', 'early-stop'):
+            with self.subTest(mode=mode):
+                self.config.write_text(json.dumps({'events': str(self.events), 'worker': True, 'mode': mode}))
+                command = [sys.executable, str(ROOT / 'benchmarks/qwen4-memory.py'),
+                           '--binary', str(self.binary), '--config', str(self.config),
+                           '--port', str(self.port), '--model', 'test-qwen4']
+                result = subprocess.run(command, capture_output=True, text=True, timeout=20)
+                self.assertIn('stopped', self.read_events()[-1])
+                if mode != 'ok':
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, '')
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertNotIn('private-user', result.stdout)
+                self.assertGreater(report['worker_peak_physical_footprint_bytes'], 0)
+                self.assertEqual(report['generated_tokens'], 512)
+                self.assertEqual(report['decode_tokens_per_second'], 512)
+                self.assertEqual(report['prefill_tokens_per_second'], 600)
+                expected = json.loads((ROOT / 'benchmarks/long.json').read_text())
+                expected['model'] = 'test-qwen4'
+                self.assertEqual([e['request'] for e in self.read_events() if 'request' in e], [expected])
 
     def test_sequence_medians_and_privacy(self):
         result = self.run_benchmark()

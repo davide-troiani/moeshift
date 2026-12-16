@@ -343,6 +343,49 @@ class RouterTest(RouterFixture):
     def test_default_timeout_forwarded(self):
         self.assertEqual(self.infer("a")["args"]["--timeout"], "600")
 
+    def test_worker_qwen4_mtp_selection(self):
+        # A header with no tensors exercises the real worker's profile selection.
+        model = self.root / "renamed.gguf"
+
+        def string(value):
+            data = value.encode()
+            return struct.pack("<Q", len(data)) + data
+
+        def check(option, expected, slots="6", nextn=1):
+            values = {
+                "general.file_type": 23,  # IQ3_XXS
+                "qwen4exp.embedding_length": 2048,
+                "qwen4exp.expert_count": 256,
+                "qwen4exp.expert_used_count": 8,
+                "qwen4exp.block_count": 41,
+                "qwen4exp.nextn_predict_layers": nextn,
+            }
+            model.write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, len(values) + 1) +
+                              string("general.architecture") + struct.pack("<I", 8) + string("qwen4exp") +
+                              b"".join(string(k) + struct.pack("<II", 4, v) for k, v in values.items()))
+            cmd = [BINARY, "--worker", "--model", str(model), "--moe-experts", str(self.root / "missing"),
+                   "--moe-prefill-bank", "256", "--moe-decode-bank", "0", "--port", str(free_port())]
+            if option:
+                cmd.extend(["--spec-type", option])
+            env = dict(os.environ, LLAMA_GPU_KEEPALIVE="0", LLAMA_MOE_PREFILL_PIPELINE="1",
+                       LLAMA_MOE_DECODE_WINDOW="12", LLAMA_MOE_LOOKAHEAD_PREFETCH="1",
+                       LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH="3", LLAMA_MOE_PROTECTED_SLOTS=slots)
+            result = subprocess.run(cmd, env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(b"manifest" in result.stderr or b"requires a build with Metal" in result.stderr,
+                            result.stderr)
+            marker = b"Qwen4 IQ3_XXS draft-mtp n_max=2"
+            if expected:
+                self.assertIn(marker + b" (" + expected + b")", result.stderr)
+            else:
+                self.assertNotIn(marker, result.stderr)
+
+        check(None, None)
+        check("draft-mtp", b"explicit")
+        check("none", None)
+        check("draft-mtp", b"explicit", slots="0")
+        check("draft-mtp", None, nextn=0)
+
     def test_worker_rejects_experts_for_other_architecture(self):
         # A metadata-only GGUF needs no model download or Python GGUF dependencies.
         model = self.root / "llama.gguf"

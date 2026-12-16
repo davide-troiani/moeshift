@@ -547,6 +547,43 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // When the default chain preserves a unique finite maximum and no
+    // probabilities were requested, avoid materializing the full vocabulary.
+    const auto & p = gsmpl->params;
+    static const auto defaults = common_params_sampling{}.samplers;
+    if (!grammar_first && !grmr && !rbudget && !p.has_logit_bias() && !p.ignore_eos &&
+        p.n_probs == 0 && p.temp == 0 && p.dynatemp_range == 0 && p.mirostat == 0 &&
+        p.typ_p == 1 && p.xtc_probability == 0 && p.penalty_repeat == 1 && p.penalty_freq == 0 &&
+        p.penalty_present == 0 && p.dry_multiplier == 0 && p.min_p >= 0 && p.min_p <= 1 &&
+        p.top_p > 0 && p.top_n_sigma < 0 && p.samplers == defaults) {
+        const auto * model = llama_get_model(ctx);
+        char arch[32];
+        if (llama_model_n_embd(model) == 2048 && llama_n_expert_used(ctx) == 8 &&
+            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            std::string(arch) == "qwen4exp" && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+            !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
+            const auto * logits = llama_get_logits_ith(ctx, idx);
+            const int n = llama_vocab_n_tokens(llama_model_get_vocab(model));
+            float best = -INFINITY;
+            int invalid = 0;
+            for (int i = 0; i < n; ++i) {
+                best = std::max(best, logits[i]);
+                invalid |= std::isnan(logits[i]);
+            }
+            unsigned matches = 0, token = 0;
+            for (int i = 0; i < n; ++i) {
+                matches += logits[i] == best;
+                token |= logits[i] == best ? unsigned(i) : 0u;
+            }
+            if (!invalid && matches == 1 && std::isfinite(best)) {
+                gsmpl->cur.resize(1);
+                gsmpl->cur[0] = { llama_token(token), best, 1.0f };
+                cur_p = { gsmpl->cur.data(), 1, 0, true };
+                return llama_token(token);
+            }
+        }
+    }
+
     gsmpl->set_logits(ctx, idx);
 
     // Check if a backend sampler has already sampled a token in which case we

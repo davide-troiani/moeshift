@@ -17,6 +17,7 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "../../src/llama-model.h"
+#include "../../src/llama-qwen4-verify.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -80,6 +81,8 @@ struct server_slot {
 
     // speculative decoding
     common_speculative * spec;
+    bool qwen4_verify_text = false;
+    bool qwen4_media = false;
 
     llama_tokens spec_draft;
     llama_tokens spec_prompt;
@@ -306,7 +309,7 @@ struct server_slot {
     }
 
     bool can_speculate() const {
-        return !!spec;
+        return spec && !qwen4_media;
     }
 
     void add_token(const completion_token_output & token) {
@@ -329,6 +332,10 @@ struct server_slot {
         // note: slot.prompt is not yet expanded with the `id` token sampled above
         //       also, need to leave space for 1 extra token to allow context shifts
         int n_draft_max = n_ctx - prompt.n_tokens() - 2;
+        if (qwen4_verify_text) {
+            // Do not change the reduction tree by extending K/V to the next padded window.
+            n_draft_max = std::min(n_draft_max, 255 - int(prompt.n_tokens() % 256));
+        }
 
         if (n_remaining > 0) {
             n_draft_max = std::min(n_draft_max, n_remaining - 1);
@@ -382,8 +389,9 @@ struct server_slot {
 
             state = SLOT_STATE_IDLE;
 
-            // do not keep context of the child slots - the parent's context is enough
-            if (task->is_child()) {
+            // The draft has no matching image prefix for a future cache hit.
+            // Child slots also rely on their parent for prompt reuse.
+            if (task->is_child() || qwen4_media) {
                 prompt_clear(false);
             }
 
@@ -702,7 +710,7 @@ private:
     // set to llama_model_n_swa(model)
     // if swa_full is enabled, this is set to 0 to simulate a non-SWA model
     int32_t n_swa;
-    bool inkling_expert_streaming = false;
+    bool avoid_prefill_splits = false;
 
     // slots / clients
     std::vector<server_slot> slots;
@@ -914,9 +922,13 @@ private:
         }
 
         char architecture[32];
-        inkling_expert_streaming = !params_base.moe_experts.empty() &&
+        const bool verify_qwen4 = qwen4_verify::supported(*model_tgt) &&
+                llama_n_rs_seq(ctx_tgt) == qwen4_verify::proposals && params_base.n_parallel == 1;
+        avoid_prefill_splits = !params_base.moe_experts.empty() &&
             llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-            std::string(architecture) == "inkling2_loop";
+            (std::string(architecture) == "inkling2_loop" ||
+             (std::string(architecture) == "qwen4exp" && llama_model_n_embd(model_tgt) == 2048 &&
+              (llama_model_n_layer(model_tgt) == 40 || verify_qwen4) && llama_n_expert_used(ctx_tgt) == 8));
 
         vocab = llama_model_get_vocab(model_tgt);
 
@@ -990,6 +1002,9 @@ private:
 
             auto cparams_mtp = common_context_params_to_llama(params_base);
             cparams_mtp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            if (verify_qwen4) {
+                cparams_mtp.n_ubatch = 128;
+            }
             cparams_mtp.type_k   = params_base.speculative.draft.cache_type_k;
             cparams_mtp.type_v   = params_base.speculative.draft.cache_type_v;
             // Qwen4's indexed attention still uses a hybrid context with a recurrent sequence cursor.
@@ -1107,6 +1122,7 @@ private:
             slot.ctx_tgt = ctx_tgt;
             slot.ctx_dft = ctx_dft.get();
             slot.spec    = spec.get();
+            slot.qwen4_verify_text = verify_qwen4;
             slot.n_ctx   = n_ctx_slot;
 
             slot.mctx                   = mctx;
@@ -1536,6 +1552,9 @@ private:
 
         SLT_DBG(slot, "launching slot : %s\n", safe_json_to_str(slot.to_json()).c_str());
 
+        // The appended head takes text token IDs and their preceding hidden rows.
+        // An image sequence can have gaps in both. Keep it entirely on the target.
+        slot.qwen4_media = slot.qwen4_verify_text && task.tokens.has_media();
         // initialize samplers
         if (task.need_sampling()) {
             try {
@@ -3114,13 +3133,13 @@ private:
                             ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
                             n_swa > 0);
 
-                    // Every split can reread the same experts in all 48 visits.
-                    if (inkling_expert_streaming && !slot.task->params.cache_prompt) {
+                    // Every checkpoint split can reread the same experts in every layer.
+                    if (avoid_prefill_splits && !slot.task->params.cache_prompt) {
                         do_checkpoint = false;
                     }
 
                     const int32_t n_before_user = slot.task->params.n_before_user;
-                    const bool n_before_user_known = n_before_user > 0 && (!inkling_expert_streaming || do_checkpoint);
+                    const bool n_before_user_known = n_before_user > 0 && (!avoid_prefill_splits || do_checkpoint);
 
                     bool has_mtmd = false;
 
@@ -3142,7 +3161,7 @@ private:
                             continue;
                         }
 
-                        if (ctx_dft) {
+                        if (ctx_dft && !slot.qwen4_media) {
                             // TODO: in the future, figure out how to infuse target embeddings to the images
                             //       for now, we skip this for simplicity
                             //       maybe we simply need to call `common_speculative_process()` on the mtmd batches in the `process_chunk` above?
@@ -3453,7 +3472,7 @@ private:
             //        }
             //    }
             //}
-            if (!common_speculative_process(spec.get(), batch_view)) {
+            if (!slots.front().qwen4_media && !common_speculative_process(spec.get(), batch_view)) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
 
                 // TODO: handle error

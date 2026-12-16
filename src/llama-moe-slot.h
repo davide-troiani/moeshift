@@ -12,12 +12,15 @@ public:
     ~llama_moe_slot_runtime();
 
     bool uses_layer(int layer) const;
+    ggml_tensor * packed_weight(ggml_tensor * original) const;
     bool lookahead_prefetch_enabled() const;
     int  lookahead_prefetch_depth() const;
     /// 每层 decode 窗口宽度（slot 数）。0 = 未启用按层窗口。
     int  decode_window() const;
     // Shared phase boundary for graph construction and expert installation.
     int window_max_rows() const;
+    bool supports_verification() const;
+    void set_verification(bool active);
     // 0 = off (no next-layer predict / prefetch). 1..16 = predicted experts per layer.
     // Safe between llama_decode calls; in-flight prefetch is drained first.
     void set_lookahead_prefetch_depth(int depth);

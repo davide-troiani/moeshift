@@ -83,13 +83,15 @@ struct llama_ssd_rows::impl {
     }
 
 #ifdef __APPLE__
+    static constexpr size_t gather_rows = 256;
+
     // At most two pages per row. The mutex and the batch bound keep every
     // reserved page in the LRU until all the disjoint reads have finished.
     void gather(const int32_t * ids, size_t count) {
         struct batch {
             impl * reader;
-            page * targets[32];
-            size_t sizes[32];
+            page * targets[2*gather_rows];
+            size_t sizes[2*gather_rows];
         } work{this, {}, {}};
         size_t n = 0;
         for (size_t i = 0; i < count; ++i) {
@@ -157,10 +159,13 @@ void llama_ssd_rows::read_rows(const int32_t * ids, size_t count, float * output
     }
     std::lock_guard<std::mutex> lock(p.mutex);
     std::vector<uint8_t> row(p.row_bytes);
+#ifdef __APPLE__
+    const size_t batch = std::min(p.capacity/2, impl::gather_rows);
+#endif
     for (size_t i = 0; i < count; ++i) {
 #ifdef __APPLE__
-        if (p.capacity >= 32 && p.row_bytes <= impl::page_size && i % 16 == 0) {
-            p.gather(ids + i, std::min<size_t>(16, count - i));
+        if (p.capacity >= 32 && p.row_bytes <= impl::page_size && i % batch == 0) {
+            p.gather(ids + i, std::min(batch, count - i));
         }
 #endif
         const uint64_t pos = p.offset + uint64_t(ids[i])*p.row_bytes;

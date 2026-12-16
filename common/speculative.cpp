@@ -1340,6 +1340,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
+        if (n_seq == 1 && n_embd == 8192 && llama_get_model(ctx_tgt)->arch == LLM_ARCH_QWEN4EXP) {
+            const float * hidden = llama_get_embeddings_pre_norm(ctx_tgt);
+            const int chunk = llama_n_ubatch(ctx_dft);
+            for (int first = 0; first < n_tokens; first += chunk) {
+                common_batch_clear(batch);
+                const int count = std::min(n_tokens - first, chunk);
+                for (int j = first; j < first + count; ++j) {
+                    common_batch_add(batch, batch_in.token[j], batch_in.pos[j], { 0 }, false);
+                }
+                std::memcpy(batch.embd, first ? hidden + (first - 1)*n_embd : pending_h[0].data(), row_bytes);
+                if (count > 1) {
+                    std::memcpy(batch.embd + n_embd, hidden + first*n_embd, (count - 1)*row_bytes);
+                }
+                if (llama_decode(ctx_dft, batch) != 0) {
+                    LOG_ERR("%s: failed to update the MTP cache at position %d\n", __func__, batch.pos[0]);
+                    return false;
+                }
+            }
+            const float * last = hidden + (n_tokens - 1)*n_embd;
+            std::memcpy(pending_h[0].data(), last, row_bytes);
+            verify_h_rows[0] = n_tokens <= 3 ? n_tokens : 0;
+            if (verify_h_rows[0]) verify_h[0].assign(hidden, last + n_embd);
+            return true;
+        }
+
         common_batch_clear(batch);
 
         for (int k = 0; k < n_tokens; ++k) {

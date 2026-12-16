@@ -58,4 +58,5 @@ struct llama_cparams {
     // other context this context cooperates with (draft -> target model for the
     // speculator architectures that share the target's token embedding / lm head)
     llama_context * ctx_other;
+    const std::vector<uint32_t> * mtp_history = nullptr;
 };

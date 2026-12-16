@@ -3,6 +3,7 @@
 #include "ggml-cpp.h"
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -82,6 +83,68 @@ static void test_qwen4_slot_storage(ggml_backend_t metal) {
         if (got[i] != (255 - i) % 21) throw std::runtime_error("incorrect mapped slot");
 }
 
+// Both phases must read the same signed slot list. Leave a valid but
+// incorrect list in graph storage so accidental reads there are detectable.
+template<int rows>
+static void test_qwen4_slots(ggml_backend_t backend) {
+    auto * ctx = ggml_init({1024*1024, nullptr, true});
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, rows);
+    auto * mapped = ggml_map_custom1(ctx, ids,
+        [](ggml_tensor * dst, const ggml_tensor * src, int, int, void *) {
+            for (int j = 0; j < 8*rows; ++j) {
+                const int slot = 7 - ((const int32_t *) src->data)[j];
+                ((int32_t *) dst->data)[j] = j % 2 ? -slot - 1 : slot;
+            }
+        }, 1, nullptr);
+    mapped->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
+    mapped->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
+    auto * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 4, 8);
+    auto * input = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 256, 1, rows);
+    auto * ready = ggml_mul_mat_id(ctx, weights, input, mapped);
+    auto * late = ggml_mul_mat_id(ctx, weights, input, mapped);
+    ready->op_params[GGML_MOE_PHASE_PARAM] = GGML_MOE_PHASE_RESIDENT;
+    late->op_params[GGML_MOE_PHASE_PARAM] = GGML_MOE_PHASE_MISSING;
+    auto * sum = ggml_add(ctx, ready, late);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, sum);
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<float> w(256*4*8), x(256*rows);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = float(1 + i/256);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = float(1 + i/(256*4));
+    ggml_backend_tensor_set(weights, w.data(), 0, ggml_nbytes(weights));
+    ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
+    int32_t unused[8*rows] = {};
+    ggml_backend_tensor_set(mapped, unused, 0, sizeof(unused));
+    int32_t published[256];
+    const int32_t * table = published;
+    for (int step = 0; step < 16; ++step) {
+        int32_t selected[8*rows];
+        for (int j = 0; j < 8*rows; ++j) selected[j] = (j + step + 2*(j/8)) % 8;
+        // Reuse the same graph with a changing snapshot of the resident slots.
+        // On each step the odd columns must be filled only by the missing phase.
+        if (step >= 8) {
+            for (auto & slot : published) slot = -1;
+            for (int j = 0; j < 8*rows; j += 2) published[selected[j]] = 7 - selected[j];
+            mapped->op_params[8] = GGML_QWEN4_HITS;
+            std::memcpy(mapped->op_params + 9, &table, sizeof(table));
+        }
+        ggml_backend_tensor_set(ids, selected, 0, sizeof(selected));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("Qwen4 slot computation failed");
+        }
+        float result[32*rows];
+        ggml_backend_tensor_get(sum, result, 0, sizeof(result));
+        ggml_backend_tensor_get(mapped, unused, 0, sizeof(unused));
+        for (int i = 0; i < 32*rows; ++i) {
+            if (unused[i/4] != 0 || result[i] != 256*(1 + i/32)*(8 - selected[i/4])) {
+                throw std::runtime_error("Qwen4 slot list was stale or aliased graph storage");
+            }
+        }
+    }
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_backend_load_all();
     auto backend = ggml_backend_init_by_name("MTL0", nullptr);
@@ -136,5 +199,8 @@ int main() {
     }
     test_qwen4_decode(backend);
     test_qwen4_slot_storage(backend);
+    test_qwen4_slots<1>(backend);
+    test_qwen4_slots<2>(backend);
+    test_qwen4_slots<3>(backend);
     ggml_backend_free(backend);
 }

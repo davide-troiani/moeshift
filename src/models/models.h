@@ -1937,9 +1937,12 @@ struct llama_model_qwen4exp : public llama_model_base {
         graph(const llama_model & model, const llm_graph_params & params, no_build)
             : llm_build_delta_net_base(params), model(model) {}
 
+        bool use_35b() const {
+            return moe_slots && n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8;
+        }
+
         bool use_35b_decode() const {
-            return moe_slots && moe_decode_phase && n_tokens == 1 && n_embd == 2048 &&
-                   hparams.n_expert == 256 && hparams.n_expert_used == 8;
+            return use_35b() && moe_decode_phase && n_tokens == 1;
         }
 
         std::pair<ggml_tensor *, ggml_tensor *> build_projection_pair(

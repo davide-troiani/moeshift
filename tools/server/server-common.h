@@ -199,6 +199,8 @@ public:
     // for compatibility with speculative decoding
     void set_token(llama_pos pos, llama_token id);
 
+    bool has_media() const { return !map_idx_to_media.empty(); }
+
     size_t size() const { return tokens.size(); }
 
     bool empty() const { return tokens.empty(); }

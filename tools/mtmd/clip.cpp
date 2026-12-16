@@ -157,6 +157,8 @@ struct clip_ctx {
     std::unique_ptr<llama_mmap_range> weight_mapping;
     ggml_backend_buffer_ptr buf;
     bool mmap_weights = false;
+    bool defer_mapped_weights = false;
+    bool (*unpark)(ggml_backend_buffer_t) = nullptr;
 
 
     int max_nodes = 8192;
@@ -175,6 +177,7 @@ struct clip_ctx {
         flash_attn_type = ctx_params.flash_attn_type;
         no_alloc = ctx_params.no_alloc;
         mmap_weights = ctx_params.mmap_weights;
+        defer_mapped_weights = ctx_params.defer_mapped_weights;
         backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
         if (!backend_cpu) {
             throw std::runtime_error("failed to initialize CPU backend");
@@ -1722,6 +1725,14 @@ struct clip_model_loader {
         LOG_INF("%s: file-backed projector weights (%zu bytes)\n", __func__, last - first);
         ctx_clip.weight_mapping = std::move(mapping);
         ctx_clip.buf = std::move(buffer);
+        // Keep the clean file mapping but release its Metal residency until
+        // the first image arrives. Text requests only need the projector metadata.
+        if (!ctx_clip.defer_mapped_weights) return true;
+        auto reg = ggml_backend_dev_backend_reg(dev);
+        using park_fn = bool (*)(ggml_backend_buffer_t);
+        auto park = (park_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_buffer_park");
+        auto unpark = (park_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_buffer_unpark");
+        if (park && unpark && park(ctx_clip.buf.get())) ctx_clip.unpark = unpark;
         return true;
 #else
         (void) ctx_clip;
@@ -3456,6 +3467,13 @@ bool clip_image_encode(struct clip_ctx * ctx, const int n_threads, clip_image_f3
 }
 
 bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_image_f32_batch * imgs_c_ptr, float * vec) {
+    if (ctx->unpark) {
+        if (!ctx->unpark(ctx->buf.get())) {
+            LOG_ERR("%s: failed to restore mapped projector weights\n", __func__);
+            return false;
+        }
+        ctx->unpark = nullptr;
+    }
     const clip_image_f32_batch & imgs = *imgs_c_ptr;
     int batch_size = imgs.entries.size();
 

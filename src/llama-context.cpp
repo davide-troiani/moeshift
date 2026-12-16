@@ -603,6 +603,11 @@ void llama_context::sched_reserve() {
         cparams.auto_fgdn = false;
     }
 
+    // A generation worker returns one row per sequence. Grow on an
+    // explicit request for more outputs instead of preallocating all logits.
+    const uint32_t pp_outputs = (moe_slots || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && model.arch == LLM_ARCH_QWEN4EXP &&
+            model.hparams.n_embd == 2048 && model.hparams.n_expert == 256 && !cparams.embeddings ?
+        n_seqs : n_tokens;
     // reserve worst-case graph
     int n_splits_pp = -1;
     int n_nodes_pp  = -1;
@@ -612,14 +617,14 @@ void llama_context::sched_reserve() {
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(),
+        auto * gf = graph_reserve(n_tokens, n_seqs, pp_outputs, mctx.get(),
                 model.hparams.no_alloc, model.hparams.no_alloc ? backend_buf_exp_size.data() : nullptr);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-                gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get());
+                gf = graph_reserve(n_tokens, n_seqs, pp_outputs, mctx.get());
             }
             if (!gf) {
                 throw std::runtime_error("failed to allocate compute pp buffers");
@@ -647,7 +652,7 @@ void llama_context::sched_reserve() {
         //
         // auto * gf = graph_reserve(n_tokens, 1, n_tokens, mctx.get());
         //
-        auto * gf = graph_reserve(n_tokens, n_seqs, n_tokens, mctx.get(), model.hparams.no_alloc);
+        auto * gf = graph_reserve(n_tokens, n_seqs, pp_outputs, mctx.get(), model.hparams.no_alloc);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute pp buffers");
         }
@@ -1430,12 +1435,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const bool quiet = !moe_quiet || std::strcmp(moe_quiet, "1") == 0;
     if (moe_slots) {
         moe_slots->ensure_unparked();
+        moe_slots->set_verification(ubatch.n_tokens == n_outputs && cparams.n_rs_seq == 2);
         const bool decode = ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows());
         if (moe_slots->adaptive_phase_change(decode)) {
             ggml_backend_sched_synchronize(sched.get());
             ggml_backend_sched_reset(sched.get());
             gf_res_prev->reset();
-            moe_slots->set_adaptive_phase(decode);
+            if (!decode || model.arch != LLM_ARCH_QWEN4EXP) moe_slots->set_adaptive_phase(decode);
         }
         if (!quiet && !decode && std::getenv("LLAMA_LES_DECODE_BANK"))
             fprintf(stderr, "moeshift: adaptive-batch: tokens=%u cap=%u\n", ubatch.n_tokens, cparams.n_ubatch);
@@ -1451,6 +1457,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 backend_ptrs.size(), graph_max_nodes(cparams.n_ubatch), cparams.pipeline_parallel, cparams.op_offload));
             if (!quiet) fprintf(stderr, "moeshift: phase-scratch: released %zu bytes before decode\n", reserved);
         }
+    }
+    if (model.arch == LLM_ARCH_QWEN4EXP && moe_slots &&
+        ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows()) && moe_slots->adaptive_phase_change(true)) {
+        moe_slots->set_adaptive_phase(true);
     }
     // 前向探针：见上面 fw_probe_guard 的说明。默认关闭，零开销。
     static const bool fw_probe = [] {
@@ -1910,6 +1920,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -1;
     }
 
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && model.arch == LLM_ARCH_QWEN4EXP &&
+            model.hparams.n_embd == 2048 && model.hparams.n_expert == 256 && model.output &&
+            model.output->ne[1] == 248320 && batch_inp.token && batch_inp.pos) {
+        if (mtp_history.empty() || !batch_inp.pos[0]) mtp_history.assign(248320/64, 0);
+        for (int j = 0; j < batch_inp.n_tokens; ++j) {
+            const unsigned id = batch_inp.token[j];
+            if (id < 248320) mtp_history[id/64] = batch_inp.pos[j] + 1;
+        }
+        cparams.mtp_history = &mtp_history;
+    }
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
@@ -1988,7 +2008,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -2247,7 +2267,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, uint32_t n_rows) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -2279,7 +2299,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     if (has_embd_pre_norm && !cparams.embeddings_pre_norm_masked) {
         // unmasked: pre-norm row exists for every token in the batch, not just
         // those flagged via batch.logits[i] -> size by token count instead.
-        embd_pre_norm.size = (size_t) hparams.n_embd_pre_norm() * n_batch;
+        const bool compact = moe_slots && moe_slots->supports_verification() && n_rows;
+        embd_pre_norm.size = (size_t) hparams.n_embd_pre_norm() * (compact ? std::max(n_rows, 3u) : n_batch);
     }
 
     for (bool enabled : cparams.embeddings_layer_inp) {
@@ -2307,7 +2328,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     // alloc only when more than the current capacity is required
     // TODO: also consider shrinking the buffer
-    if (!buf_output || prev_size < new_size) {
+    if (!buf_output || prev_size < new_size ||
+        (n_rows && n_rows <= 3 && moe_slots && moe_slots->supports_verification() && prev_size > new_size + (16u << 20))) {
         if (buf_output) {
 #ifndef NDEBUG
             // This doesn't happen often, but may be annoying in some cases (like the HellaSwag benchmark)
@@ -2591,10 +2613,14 @@ llm_graph_params llama_context::graph_params(
                       const llama_ubatch & ubatch,
             const llama_memory_context_i * mctx,
                           llm_graph_type   gtype) const {
+    llama_cparams graph_config = cparams;
+    if (moe_slots && moe_slots->supports_verification() && ubatch.n_tokens > uint32_t(moe_slots->window_max_rows())) {
+        graph_config.n_rs_seq = 0;
+    }
     return {
         /*.arch        =*/ model.arch,
         /*.hparams     =*/ model.hparams,
-        /*.cparams     =*/ cparams,
+        /*.cparams     =*/ graph_config,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
         /*.sched       =*/ sched.get(),

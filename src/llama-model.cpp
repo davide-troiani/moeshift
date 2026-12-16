@@ -1298,6 +1298,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const bool map_qwen4_weights = arch == LLM_ARCH_QWEN4EXP && moe_slot_bank_enabled() &&
         ml.use_mmap && !ml.files.empty() && !ml.no_alloc && !ml.check_tensors && !use_mlock;
 
+    const bool map_large_weights = map_qwen4_weights && hparams.n_embd == 2048 &&
+            hparams.n_expert == 256 && hparams.n_expert_used == 8;
+
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
@@ -1627,7 +1630,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             if (map_qwen4_weights && is_default_buft && buffer_from_host_ptr_supported &&
                 (dev == cpu_dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0)) {
                 for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
-                    if ((tensor != tok_embd && tensor != output) || tensor->view_src || tensor->data) {
+                    if (tensor->view_src || tensor->data) {
+                        continue;
+                    }
+                    // Only GGUF-backed tensors can be mapped. Expert slots and other
+                    // runtime allocations still belong to the backend allocator.
+                    if (tensor != tok_embd && tensor != output &&
+                            (!map_large_weights || ggml_nbytes(tensor) < 256*1024 || !ml.get_weight(tensor->name))) {
                         continue;
                     }
                     const auto & weight = ml.require_weight(tensor->name);

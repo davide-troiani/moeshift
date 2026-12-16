@@ -230,7 +230,7 @@ private:
 
     // Make sure enough space is available for outputs.
     // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
+    uint32_t output_reserve(int32_t n_outputs, uint32_t n_rows = 0);
 
     void output_reorder();
 
@@ -284,6 +284,7 @@ private:
     std::unique_ptr<llama_moe_slot_runtime> moe_slots;
 
     llama_cparams cparams;
+    std::vector<uint32_t> mtp_history;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;

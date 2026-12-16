@@ -47,11 +47,10 @@ int main() {
         }
     }
     // Exercise parallel gathers across batches, including duplicates and page seams.
-    {
-        constexpr size_t budget = 32*16384;
+    for (size_t budget : {32*16384, 512*16384}) {
         llama_ssd_rows reader(fd, offset, GGML_TYPE_F32, cols, rows, budget);
         std::vector<int32_t> ids{25, 25, rows-1};
-        for (int i = 0; i < 50; ++i) ids.push_back(25 + 64*i);
+        for (int i = 0; i < 600; ++i) ids.push_back((25 + 64*i) % rows);
         std::vector<float> out(cols*ids.size());
         reader.read_rows(ids.data(), ids.size(), out.data());
         for (size_t i = 0; i < ids.size(); ++i) {

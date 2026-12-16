@@ -180,6 +180,21 @@ int main(int argc, char ** argv) {
         const auto key = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
         const auto arch = key >= 0 && gguf_get_kv_type(metadata.get(), key) == GGUF_TYPE_STRING
             ? llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) : LLM_ARCH_UNKNOWN;
+        if (use_mtp && streaming_experts && arch == LLM_ARCH_QWEN4EXP &&
+                params.les_prefill_bank == 256 && params.les_decode_bank == 0) {
+            const auto matches = [&](const char * name, uint32_t expected) {
+                const auto idx = gguf_find_key(metadata.get(), name);
+                return idx >= 0 && gguf_get_kv_type(metadata.get(), idx) == GGUF_TYPE_UINT32 &&
+                    gguf_get_val_u32(metadata.get(), idx) == expected;
+            };
+            if (matches("general.file_type", LLAMA_FTYPE_MOSTLY_IQ3_XXS) &&
+                    matches("qwen4exp.embedding_length", 2048) && matches("qwen4exp.expert_count", 256) &&
+                    matches("qwen4exp.expert_used_count", 8) && matches("qwen4exp.block_count", 41) &&
+                    matches("qwen4exp.nextn_predict_layers", 1)) {
+                params.speculative.draft.n_max = 2;
+                std::cerr << "moeshift: Qwen4 IQ3_XXS draft-mtp n_max=2 (explicit)\n";
+            }
+        }
         if (use_mtp && arch != LLM_ARCH_QWEN4EXP) {
             std::cerr << "moeshift: spec-type draft-mtp requires a qwen4exp GGUF model\n";
             return 1;

@@ -175,6 +175,7 @@ struct mtmd_context {
     mtmd_context_params ms_load_params {};
     bool                ms_load_no_alloc = false;
     bool                ms_mmap_weights = false;
+    bool                ms_defer_mapped_weights = false;
 
     // Capability (not residency): stays true across an mtmd_vision_unload() so that
     // mtmd_support_vision() keeps describing what the model can do, not what is loaded.
@@ -225,7 +226,10 @@ struct mtmd_context {
         ms_load_fname(mmproj_fname ? mmproj_fname : ""),
         ms_load_params(ctx_params),
         ms_load_no_alloc(no_alloc),
-        ms_mmap_weights(mmap_weights)
+        ms_mmap_weights(mmap_weights),
+        // Qwen4 35B exposes 40 layers when the optional prediction block is skipped.
+        ms_defer_mapped_weights(mmap_weights && text_model && llama_model_n_embd(text_model) == 2048 &&
+                (llama_model_n_layer(text_model) == 40 || llama_model_n_layer(text_model) == 41))
     {
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
@@ -306,6 +310,7 @@ struct mtmd_context {
             /* cb_eval_user_data */ ms_load_params.cb_eval_user_data,
             /* no_alloc          */ ms_load_no_alloc,
             /* mmap_weights      */ ms_mmap_weights,
+            /* defer_mapped_weights */ ms_defer_mapped_weights,
         };
 
         auto res = clip_init(ms_load_fname.c_str(), ctx_clip_params);

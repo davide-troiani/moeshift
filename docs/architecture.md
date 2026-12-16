@@ -163,7 +163,10 @@ execution.
 
 On Qwen4-35B-A3B, Metal publishes the eight selected IDs in shared memory.
 The CPU polls for those IDs, maps them to slots and signals the queued
-resident work. Dispatch workers read missing weights directly into their slots.
+resident work. The CPU can publish those slot IDs while the previous Metal
+command buffer is still finishing. Each layer therefore keeps its own ID
+storage for the lifetime of the graph, separate from temporary routing weights.
+Dispatch workers read missing weights directly into their slots.
 Only the missing phase waits for the last reader. Polling can increase CPU use.
 
 ```mermaid
@@ -320,6 +323,8 @@ The architecture relies on the following invariants:
 - The resident/missing path executes on Metal and respects the missing-read
   completion boundary.
 - Context growth prepares replacement storage before switching live tensors.
+- A new sequence starts with a zero-filled recurrent state row, even if the
+  previous sequence left non-finite values in that row.
 - One response owns the inference lease until its completion or cancellation.
 - Model resources belong to the worker, whose lifetime is bounded by the server.
 

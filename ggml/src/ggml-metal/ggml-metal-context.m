@@ -785,7 +785,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 }
 
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
-    //const int64_t t_start = ggml_time_us();
+    // The CPU writes these IDs before the preceding command buffer retires.
+    // Keep them out of GPU scratch for the entire graph, even without reordering.
+    for (int i = next_decode_map(gf, 0); i < gf->n_nodes; i = next_decode_map(gf, i + 1)) {
+        ggml_set_input(gf->nodes[i]);
+        ggml_set_output(gf->nodes[i]);
+    }
 
     if (ctx->use_graph_optimize) {
 

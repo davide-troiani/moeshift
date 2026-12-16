@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include <cmath>
 #include <stdexcept>
@@ -41,6 +42,44 @@ static void test_qwen4_decode(ggml_backend_t backend) {
     }
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
+}
+
+// The CPU publishes mapped IDs while Metal can still write earlier router scratch.
+static void test_qwen4_slot_storage(ggml_backend_t metal) {
+    ggml_context_ptr ctx(ggml_init({1024*1024, nullptr, true}));
+    ggml_backend_ptr cpu(ggml_backend_init_by_name("CPU", nullptr));
+    if (!cpu) throw std::runtime_error("CPU backend is required");
+    ggml_backend_t backends[] = {metal, cpu.get()};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, 128, false, true));
+    auto * graph = ggml_new_graph_custom(ctx.get(), 128, false);
+    auto * scores = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 256);
+    ggml_set_output(scores); // Leave the eight gathered weights as the first reusable block.
+    auto * ids = ggml_argsort_top_k(ctx.get(), scores, 8);
+    auto * weights = ggml_get_rows(ctx.get(), ggml_reshape_2d(ctx.get(), scores, 1, 256), ids);
+    auto * sum = ggml_sum_rows(ctx.get(), ggml_reshape_1d(ctx.get(), weights, 8));
+    ggml_build_forward_expand(graph, sum);
+    auto * slots = ggml_map_custom1(ctx.get(), ids,
+        [](ggml_tensor * dst, const ggml_tensor * src, int, int, void *) {
+            for (int i = 0; i < 8; ++i) ((int32_t *) dst->data)[i] = ((const int32_t *) src->data)[i] % 21;
+        }, 1, nullptr);
+    slots->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
+    slots->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
+    ggml_build_forward_expand(graph, slots);
+    ggml_backend_sched_set_tensor_backend(sched.get(), scores, metal);
+    if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) throw std::runtime_error("router allocation failed");
+    if (ggml_backend_sched_get_tensor_backend(sched.get(), slots) != metal)
+        throw std::runtime_error("slot mapping left the Metal decode graph");
+    if (slots->data == weights->data) throw std::runtime_error("CPU slot IDs alias GPU routing weights");
+
+    float logits[256];
+    for (int i = 0; i < 256; ++i) logits[i] = float(i);
+    ggml_backend_tensor_set(scores, logits, 0, sizeof(logits));
+    if (ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("scheduled router computation failed");
+    int32_t got[8];
+    ggml_backend_tensor_get(slots, got, 0, sizeof(got));
+    for (int i = 0; i < 8; ++i)
+        if (got[i] != (255 - i) % 21) throw std::runtime_error("incorrect mapped slot");
 }
 
 int main() {
@@ -96,5 +135,6 @@ int main() {
         ggml_free(ctx);
     }
     test_qwen4_decode(backend);
+    test_qwen4_slot_storage(backend);
     ggml_backend_free(backend);
 }

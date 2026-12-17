@@ -564,9 +564,20 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             const int n = llama_vocab_n_tokens(llama_model_get_vocab(model));
-            float best = -INFINITY;
             int invalid = 0;
-            for (int i = 0; i < n; ++i) {
+            // Independent maxima keep a single long dependency chain off the decode path.
+            constexpr int width = 16;
+            float peak[width];
+            std::fill_n(peak, width, -INFINITY);
+            int i = 0;
+            for (; i <= n - width; i += width) {
+                for (int j = 0; j < width; ++j) {
+                    peak[j] = std::max(peak[j], logits[i+j]);
+                    invalid |= std::isnan(logits[i+j]);
+                }
+            }
+            float best = *std::max_element(peak, peak + width);
+            for (; i < n; ++i) {
                 best = std::max(best, logits[i]);
                 invalid |= std::isnan(logits[i]);
             }

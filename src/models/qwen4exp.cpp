@@ -1160,6 +1160,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);
 
+    // At a fresh single-sequence prefill every recurrent layer reads zeros.
+    // Keep one zero row in graph scratch. Each layer still writes its own cache.
+    const bool fresh = use_35b() && !moe_decode_phase && n_seqs == 1 && cparams.n_rs_seq == 0 &&
+            mctx_cur->get_size() == 1 && mctx_cur->get_rs_z() == 0 && mctx_cur->get_head() == 0 &&
+            ssm_states_all->type == GGML_TYPE_F32 && ssm_states_all->ne[1] == 1 &&
+            hparams.n_embd_s() == 128*128*32;
+    if (fresh && !zero_state) {
+        zero_state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+    }
+
     ggml_tensor * conv_kernel      = model.layers[il].ssm_conv1d;
     const int64_t conv_kernel_size = conv_kernel->ne[0];
 
@@ -1173,7 +1183,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 conv_states_all->ne[1] == qwen4_verify::rows)) &&
             conv_kernel->type == GGML_TYPE_F32 && ggml_is_contiguous(conv_kernel) &&
             conv_states_all->type == GGML_TYPE_F32 && ggml_is_contiguous(conv_states_all)) {
-        auto * history = build_rs(inp, conv_states_all, 3*conv_channels, n_seqs);
+        auto * history = fresh ? ggml_view_2d(ctx0, zero_state, 3*conv_channels, 1, zero_state->nb[1], 0)
+                               : build_rs(inp, conv_states_all, 3*conv_channels, n_seqs);
         ggml_tensor * inputs[] = { qkv_mixed, conv_kernel, history, conv_states_all };
         conv_qkv_mix = ggml_custom_4d(ctx0, GGML_TYPE_F32, conv_channels, n_seq_tokens, 1, 1, inputs, 4,
                 [](ggml_tensor * dst, int, int, void *) {
@@ -1292,7 +1303,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     } else {
         const bool direct = use_35b_decode() && n_seqs == 1 && ssm_states_all->ne[1] == 1 &&
                 mctx_cur->get_rs_z() < 0 && mctx_cur->get_head() == 0;
-        ggml_tensor * state = direct ? ssm_states_all : build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
+        ggml_tensor * state = fresh ? zero_state :
+                direct ? ssm_states_all : build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
         state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
         cb(state, "state_predelta", il);
         output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);

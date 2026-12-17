@@ -1704,23 +1704,25 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return std::make_pair(gate, up);
     };
 
-    auto reduce_qwen4 = [&](ggml_tensor * experts) -> ggml_tensor * {
+    auto reduce_qwen4 = [&](ggml_tensor * experts, ggml_tensor * late = nullptr) -> ggml_tensor * {
         if (weight_before_ffn || arch != LLM_ARCH_QWEN4EXP || !moe_slots ||
                 n_embd != 2048 || n_expert != 256 || n_expert_used != 8 || hparams.n_expert_used != 8 ||
                 experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights)) {
             return nullptr;
         }
-        ggml_tensor * inputs[] = { experts, weights };
-        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, inputs, 2,
+        ggml_tensor * inputs[] = { experts, weights, late };
+        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1, inputs, late ? 3 : 2,
                 [](ggml_tensor * dst, int, int, void *) {
                     const auto * x = (const float *) dst->src[0]->data;
                     const auto * w = (const float *) dst->src[1]->data;
                     for (int64_t t = 0; t < dst->ne[1]; ++t) {
                         for (int j = 0; j < 2048; ++j) {
-                            float sum = x[t*8*2048 + j] * w[t*8];
-                            for (int c = 1; c < 8; ++c) {
-                                sum += x[(t*8 + c)*2048 + j] * w[t*8 + c];
+                            float sum = 0;
+                            for (int c = 0; c < 8; ++c) {
+                                const int64_t i = (t*8 + c)*2048 + j;
+                                const float value = dst->src[2] ? x[i] + ((const float *) dst->src[2]->data)[i] : x[i];
+                                sum += value * w[t*8 + c];
                             }
                             ((float *) dst->data)[t*2048 + j] = sum;
                         }
@@ -1779,6 +1781,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         };
         ggml_tensor * resident = phase(GGML_MOE_PHASE_RESIDENT);
         ggml_tensor * missing = phase(GGML_MOE_PHASE_MISSING);
+        if (late_weights && n_tokens == 1 && !scale_down) {
+            if (auto * out = reduce_qwen4(resident, missing)) return out;
+        }
         ggml_tensor * experts = ggml_add(ctx0, resident, missing);
         if (scale_down) {
             experts = ggml_mul(ctx0, experts, scale_down);

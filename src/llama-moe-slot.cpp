@@ -40,6 +40,7 @@
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <TargetConditionals.h>
 #endif
 #endif
@@ -512,6 +513,37 @@ struct llama_moe_slot_runtime::impl {
         uint8_t * prompt_pack = nullptr;
         int spill = 0;
         uint8_t * decode_pack = nullptr;
+#ifdef __APPLE__
+        uint8_t * source = nullptr;
+        size_t source_size = 0;
+
+        ~layer_state() {
+            if (source) munmap(source, source_size);
+        }
+
+        // File-backed pages stay reclaimable. A cold read goes through pread
+        // to avoid a sequence of page faults on the decode critical path.
+        bool copy_resident(void * dst, size_t offset, size_t bytes) const {
+            if (!source || offset > source_size || bytes > source_size - offset) return false;
+            static const size_t page = getpagesize();
+            const size_t first = offset/page*page;
+            const size_t span = offset + bytes - first;
+            const size_t count = (span + page - 1)/page;
+            char status[513]; // Up to 2 MiB of weights and a partial page.
+            if (count > sizeof(status) || mincore(source + first, span, status) != 0 ||
+                    !std::all_of(status, status + count, [](char p) { return p & MINCORE_INCORE; })) {
+                return false;
+            }
+            auto copy = [&](size_t i) {
+                const size_t start = i*bytes/2;
+                memcpy((uint8_t *) dst + start, source + offset + start, (i+1)*bytes/2 - start);
+            };
+            dispatch_apply_f(2, DISPATCH_APPLY_AUTO, &copy, [](void * ctx, size_t i) {
+                (*static_cast<decltype(copy) *>(ctx))(i);
+            });
+            return true;
+        }
+#endif
         bool pack_ok = false;
         int32_t window_start = 0;   // 本层 decode 窗口的起始 slot（0 表示未启用窗口）
         /// 本层窗口的**总宽度**（缓存区 c_il + 预读暂存区 K）。各层可不同 ——
@@ -1760,9 +1792,17 @@ install_timing start_demand(
         if (mode == 0 && packed) {
             struct iovec dst[ kMoeSsdMaxIov ];
             for (int i = 0; i < count; ++i) dst[i] = {packed + items[i].slot*stride, stride};
-            const int fd = fd_for(path);
             const int64_t start = now_ns();
-            readv_span(fd, base + size_t(items[0].expert)*stride, dst, count);
+            const size_t offset = base + size_t(items[0].expert)*stride;
+#ifdef __APPLE__
+            if (window_mode && count == 1 && state.copy_resident(dst[0].iov_base, offset, stride)) {
+                io_bytes_all.fetch_add(stride, std::memory_order_relaxed);
+                io_calls_all.fetch_add(1, std::memory_order_relaxed);
+            } else
+#endif
+            {
+                readv_span(fd_for(path), offset, dst, count);
+            }
             const auto dt = now_ns() - start;
             stats.pread_ns.fetch_add(dt, std::memory_order_relaxed);
             stats.n_bytes.fetch_add(count*stride, std::memory_order_relaxed);
@@ -1997,6 +2037,18 @@ install_timing start_demand(
             if (st.protected_cache.enabled()) st.protected_cache.recent_limit = 11;
             st.prompt_pack = data + ((il+1) % 2)*pitch;
             st.decode_pack = data + decode_bytes;
+#ifdef __APPLE__
+            const int fd = fd_for(st.dec_pack_path);
+            const size_t size = st.dec_pack_base + n_expert*st.dec_pack_stride;
+            struct stat info;
+            if (model.arch == LLM_ARCH_QWEN4EXP && fstat(fd, &info) == 0 && info.st_size >= (off_t) size) {
+                void * mapping = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+                if (mapping != MAP_FAILED) {
+                    st.source = (uint8_t *) mapping;
+                    st.source_size = size;
+                }
+            }
+#endif
             decode_bytes += st.window_width * st.dec_pack_stride;
             auto add = [&](const std::vector<binding> & list, uint8_t * ptr, size_t offset, size_t stride) {
                 for (const auto & b : list) {
@@ -2793,7 +2845,8 @@ void llama_moe_slot_runtime::add_process_ns(int64_t ns) {
 }
 
 bool llama_moe_slot_runtime::lookahead_prefetch_enabled() const {
-    return pimpl->lookahead.enabled;
+    // Packed Qwen4 can use all of its slots for demand when the read budget is zero.
+    return pimpl->lookahead.enabled && (!pimpl->prompt_bytes || pimpl->lookahead.read_n > 0);
 }
 
 int llama_moe_slot_runtime::lookahead_prefetch_depth() const {
@@ -2978,7 +3031,7 @@ void llama_moe_slot_runtime::process(
     // Verification can share the window across up to three rows.
     const bool window_mode = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
     auto & state = window_mode ? pimpl->decode_state(layer) : pimpl->layers[layer];
-    const bool lookahead_step = pimpl->lookahead.enabled && window_mode;
+    const bool lookahead_step = window_mode && lookahead_prefetch_enabled();
     // Prefill overwrites the same storage: finish all previous prefetch reads first.
     if (!window_mode && pimpl->was_window) pimpl->lookahead.drain();
 
@@ -3153,7 +3206,7 @@ void llama_moe_slot_runtime::process(
     //
     // 这不是预读（不读任何字节），只是把已有的预测信号用来改进淘汰决策。
     std::vector<uint8_t> keep;
-    if (window_mode && pimpl->lookahead.enabled) {
+    if (lookahead_step) {
         std::vector<int32_t> pred;
         {
             std::lock_guard<std::mutex> lk(pimpl->pred_mtx);
@@ -3174,7 +3227,7 @@ void llama_moe_slot_runtime::process(
 
     if (window_mode && state.protected_cache.enabled()) state.protected_cache.begin_step(requested);
     std::vector<llama_moe_slot_runtime::impl::pending_install> pending;
-    pending.reserve((size_t) std::min((int32_t) pimpl->n_slots, pimpl->n_expert));
+    pending.reserve(std::min(count, (size_t) pimpl->n_expert));
 
     int transient = 0;
     for (size_t pos = 0; pos < count; ++pos) {

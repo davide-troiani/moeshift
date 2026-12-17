@@ -3,7 +3,7 @@
 #include <thread>
 class gpu_keepalive {
 public:
-    gpu_keepalive();
+    explicit gpu_keepalive(unsigned iterations);
     ~gpu_keepalive();
     bool ready = false;
 private:

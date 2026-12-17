@@ -58,6 +58,29 @@ int main() {
         }
         assert(reader.cached_bytes() <= budget);
     }
+    // The Qwen4 BF16 table is indexed by row, even at an unaligned file offset.
+    {
+        constexpr int width = 128;
+        constexpr size_t row_size = width*sizeof(ggml_bf16_t);
+        std::vector<ggml_bf16_t> data(200*width);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = ggml_fp32_to_bf16(float(i%239));
+        assert(pwrite(fd, data.data(), data.size()*sizeof(data[0]), offset) == (ssize_t)(200*row_size));
+        llama_ssd_rows reader(fd, offset, GGML_TYPE_BF16, width, 200, 64*row_size);
+        std::vector<int32_t> ids{199, 0, 64, 199};
+        std::vector<float> out(ids.size()*width);
+        reader.read_rows(ids.data(), ids.size(), out.data());
+        reader.read_rows(ids.data(), ids.size(), out.data());
+        assert(reader.bytes_read() == 3*row_size);
+        for (size_t i = 0; i < out.size(); ++i) {
+            assert(out[i] == float((ids[i/width]*width + i%width)%239));
+        }
+        ids.resize(200);
+        for (int i = 0; i < 200; ++i) ids[i] = i;
+        out.resize(ids.size()*width);
+        reader.read_rows(ids.data(), ids.size(), out.data());
+        assert(reader.cached_bytes() == 64*row_size);
+        for (size_t i = 0; i < out.size(); ++i) assert(out[i] == float(i%239));
+    }
     // Reject declared payload past EOF; an early EOF after opening must also be detected.
     bool threw=false;
     try{llama_ssd_rows bad(fd,offset,GGML_TYPE_F32,cols,rows+1,32768);}catch(const std::exception&){threw=true;}

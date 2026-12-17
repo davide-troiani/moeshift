@@ -926,6 +926,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     };
 
     GGML_ASSERT(ne12 <= INT16_MAX && ne13 <= INT16_MAX);
+    // Share activation loads across four rows of Qwen4 attention projections.
+    if (qwen4 && ne11 == 1 && tsrc1 == GGML_TYPE_F32 &&
+            (tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_IQ4_XS) &&
+            ((ne00 == 2048 && (ne01 == 12288 || ne01 == 8192)) || (ne00 == 4096 && ne01 == 2048))) {
+        nr0 = 4;
+        suffix = "_qwen4";
+    }
+
     const int16_t r2 = (int16_t) (ne12 / ne02);
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
@@ -1124,7 +1132,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             {
                 nsg = N_SG_IQ3_S;
                 nr0 = N_R0_IQ3_S;
-                smem = 512*4;
+                if (op->op_params[GGML_MOE_PHASE_PARAM] && op->src[2]->ne[1] == 1 &&
+                        op->src[2]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_MOE_PIPELINE) {
+                    suffix = "_qwen4";
+                    if (op->src[0]->ne[0] == 512 && op->src[0]->ne[1] == 2048) {
+                        suffix = "_down";
+                        nr0 = 8;
+                    }
+                } else {
+                    smem = 512*4;
+                }
             } break;
         case GGML_TYPE_IQ2_S:
             {
@@ -1475,7 +1492,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
         bool    has_scap,
         bool    has_kvpad,
         int32_t nsg,
-        int32_t nwg) {
+        int32_t nwg,
+        bool    qwen4) {
     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
 
     char base[256];
@@ -1492,6 +1510,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
             ggml_type_name(op->src[1]->type),
             dk,
             dv);
+
+    if (qwen4 && dk == 256 && dv == 256 && op->src[1]->type == GGML_TYPE_Q8_0 &&
+            op->src[2]->type == GGML_TYPE_Q8_0 && has_mask && !has_sinks && !has_bias && !has_scap && !has_kvpad) {
+        snprintf(base, sizeof(base), "kernel_qwen4_sparse_vec");
+    }
 
     snprintf(name, 256, "%s_mask=%d_sink=%d_bias=%d_scap=%d_kvpad=%d_ns10=%d_ns20=%d_nsg=%d_nwg=%d",
             base,

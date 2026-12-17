@@ -361,7 +361,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const char * name = kind == GGML_QWEN4_CONV ? "kernel_qwen4_conv" :
                                     kind == GGML_QWEN4_STEP ? "kernel_qwen4_step" :
                                     kind == GGML_QWEN4_INJECT4 ? "kernel_qwen4_inject4" :
-                                    kind == GGML_QWEN4_MOE8 ? "kernel_qwen4_moe8" :
+                                    kind == GGML_QWEN4_MOE8 ? (node->src[2] ? "kernel_qwen4_merge8" : "kernel_qwen4_moe8") :
                                     kind == GGML_QWEN4_MIX4 ? "kernel_qwen4_mix4" :
                                     kind == GGML_QWEN4_QSA4 ? "kernel_qwen4_qsa4" : "kernel_qwen4_pool4";
                 auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
@@ -401,6 +401,9 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     ggml_metal_encoder_set_bytes(ctx->enc, &width, sizeof(width), 5);
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, (width + 255)/256, node->ne[1], 1, 256, 1, 1);
                 } else if (kind == GGML_QWEN4_MIX4 || kind == GGML_QWEN4_MOE8) {
+                    if (kind == GGML_QWEN4_MOE8 && node->src[2]) {
+                        ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[2]), 3);
+                    }
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 4, node->ne[1], 1, 128, 1, 1);
                 } else {
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[1], 1, 1, 128, 1, 1);
@@ -972,6 +975,22 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     if (op->op == GGML_OP_SCALE) {
         args.scale = ggml_get_op_params_f32(op, 0);
         args.bias  = ggml_get_op_params_f32(op, 1);
+        static const ggml_op ops[] = {GGML_OP_SCALE, GGML_OP_UNARY};
+        if (ctx->qwen4 && ctx->rows == 1 && ctx->use_fusion && ne0 == 256 && ggml_nrows(op) == 1 &&
+                !(op->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_is_contiguous(op->src[0]) &&
+                op->type == GGML_TYPE_F32 && args.scale == 0.25f && args.bias == 0 &&
+                ctx->can_fuse(idx, ops, 2) && ggml_get_unary_op(ctx->node(idx+1)) == GGML_UNARY_OP_SILU) {
+            auto * dst = ctx->node(idx+1);
+            if (!ggml_metal_op_concurrency_check(ctx, dst)) ggml_metal_op_concurrency_reset(ctx);
+            const char * name = "kernel_qwen4_scale_silu";
+            auto pipeline = ggml_metal_library_get_pipeline(lib, name);
+            if (!pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_buffer(enc, bid_src0, 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(dst), 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 2, 1, 1, 32, 1, 1);
+            return 2;
+        }
     }
 
     if (op->op == GGML_OP_FILL) {
@@ -3233,7 +3252,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.logit_softcap =*/ logit_softcap,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, nwg);
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, nsg, nwg, ctx->qwen4 && ctx->rows == 1);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 

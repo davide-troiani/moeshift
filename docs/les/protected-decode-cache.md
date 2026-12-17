@@ -53,6 +53,12 @@ lookahead ranks eight candidates for the next layer and skips cached experts
 before applying the read limit. This can increase SSD traffic without adding
 slots or changing the router's selection.
 
+On packed Qwen4-35B-A3B, setting `LLAMA_MOE_PREFETCH_READ` to `0` skips the
+lookahead projection and loads experts on demand. Keep lookahead enabled
+with depth 3 to preserve the window layout. All 15 base slots remain available.
+This trades advance reads for less GPU work and can help with a large protected
+cache. A smaller cache or a cold SSD may benefit from the default two reads.
+
 With the Inkling 2 Mini preset, 48 visits use 24 decode windows. Each block
 inside the loop uses a single window with 45 recent and 18 protected slots.
 Other blocks use 21 slots each. The

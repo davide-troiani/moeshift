@@ -6,8 +6,7 @@
 #include <future>
 #include <string>
 
-static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started) {
-    const unsigned iterations = 500000;
+static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started, unsigned iterations) {
     const unsigned groups = 1;
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -50,13 +49,13 @@ static int run_keepalive(std::atomic<bool>& stopped, std::promise<bool>& started
     return 0;
 }
 
-gpu_keepalive::gpu_keepalive() {
+gpu_keepalive::gpu_keepalive(unsigned iterations) {
     const char * enabled = std::getenv("LLAMA_GPU_KEEPALIVE");
     if (enabled && std::string(enabled) == "0") { ready = true; return; }
     std::promise<bool> started;
     auto status = started.get_future();
-    worker = std::thread([this, started = std::move(started)]() mutable {
-        const int rc = run_keepalive(stopped, started);
+    worker = std::thread([this, iterations, started = std::move(started)]() mutable {
+        const int rc = run_keepalive(stopped, started, iterations);
         if (rc) fprintf(stderr, "moeshift: keepalive: worker failed (%d)\n", rc);
         try { started.set_value(false); } catch (const std::future_error&) {}
     });

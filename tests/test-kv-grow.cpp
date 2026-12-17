@@ -10,6 +10,29 @@ static void check(bool ok) {
 }
 
 int main() {
+    // PLE history must visit every requested sequence sharing a cell,
+    // including the last bit, and ignore unrequested intermediate IDs.
+    llama_kv_cells cells;
+    cells.resize(2);
+    cells.pos_set(0, 7);
+    cells.ext_set(0, {42});
+    for (int id : {0, 1, LLAMA_MAX_SEQ - 1}) cells.seq_add(0, id);
+    std::bitset<LLAMA_MAX_SEQ> seqs;
+    std::vector<llama_seq_id> seen;
+    auto visit = [&](llama_seq_id id, llama_pos pos, llama_token tok) {
+        check(pos == 7 && tok == 42);
+        seen.push_back(id);
+    };
+    cells.for_each_token_in(seqs, 0, 8, visit);
+    check(seen.empty());
+    seqs.set(0);
+    cells.for_each_token_in(seqs, 0, 8, visit);
+    check(seen == std::vector<llama_seq_id>{0});
+    seqs.set(LLAMA_MAX_SEQ - 1);
+    seen.clear();
+    cells.for_each_token_in(seqs, 0, 8, visit);
+    check(seen == std::vector<llama_seq_id>{0, LLAMA_MAX_SEQ - 1});
+
     setenv("LLAMA_KV_GROW", "1", 1);
     std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
     auto & hp = model->hparams;

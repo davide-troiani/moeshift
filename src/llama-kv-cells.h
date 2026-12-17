@@ -34,6 +34,8 @@ class llama_kv_cells {
 public:
     template<typename F>
     void for_each_token_in(const std::bitset<LLAMA_MAX_SEQ> & seqs, llama_pos p0, llama_pos p1, F && f) const {
+        llama_seq_id end = LLAMA_MAX_SEQ;
+        while (end && !seqs.test(end - 1)) --end;
         for (const auto & i : used) {
             if (pos[i] < p0 || pos[i] >= p1) {
                 continue;
@@ -44,7 +46,7 @@ public:
                 continue;
             }
 
-            for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            for (llama_seq_id s = 0; s < end; ++s) {
                 if (m.test(s)) {
                     f(s, pos[i], ext[i].tok);
                 }

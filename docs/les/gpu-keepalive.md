@@ -25,7 +25,10 @@ and power consumption while the model worker exists.
 
 `tools/server/gpu-keepalive.mm` runs a small compute kernel on a separate Metal
 queue and a 512-byte buffer. It does not access model tensors. Each command uses
-one 32-thread threadgroup and 500,000 FMA iterations; the CPU waits for completion.
+one 32-thread threadgroup. The Qwen4-35B-A3B IQ3_XXS streaming profile with
+256 prefill slots, zero shared decode slots and MTP off uses 50,000 FMA
+iterations per command to reduce contention with short decode operations.
+Other profiles retain 500,000 iterations. The CPU waits for completion.
 
 Keepalive starts before model loading. Initialization failure prevents worker
 startup; subsequent Metal errors are logged and end the keepalive thread.

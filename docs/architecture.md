@@ -174,6 +174,13 @@ CPU mapping before resident work starts. Dispatch workers read missing
 weights directly into their slots. Only the missing phase waits for the
 last read. The CPU polls the shared IDs, which can increase CPU usage.
 
+For packed Qwen4-35B-A3B the GPU publishes IDs and computes resident experts in
+one command buffer. On macOS, the loader checks whether all pages of a requested
+expert are resident in a read-only mapping of its packed file. On a hit, two
+workers can copy disjoint halves to the same slot. A cold or unavailable mapping
+uses the existing descriptor reader. Clean file pages remain reclaimable by
+macOS. The mappings do not reserve Metal storage for the full files.
+
 ```mermaid
 sequenceDiagram
     participant R as Router and scheduler
@@ -206,12 +213,24 @@ The phase vocabulary is shared across scheduling and execution:
 | `RESIDENT` | Compute selected experts whose weights are already available. |
 | `MISSING` | Compute the remaining selected experts after their reads complete. |
 
-Qwen4-35B-A3B also reads independent PLE embedding pages concurrently within
-the existing cache budget. During single-token decode, Metal pools four Q8_0
-indexer keys in one pass and the graph reads single-row recurrent state
-directly when no reset or copy is needed.
+Qwen4-35B-A3B reads independent PLE embeddings concurrently. For the hashed
+128-column BF16 table, the 32 MiB data cache stores individual 256-byte rows.
+The row index and eviction metadata use additional memory. During single-token
+decode, Metal pools four Q8_0 indexer keys in one pass. Sparse Q8_0 attention
+walks visible cells in their original order and skips entries masked with
+negative infinity. The graph reads single-row recurrent state directly when
+no reset or copy is needed.
 
-For Qwen4-35B-A3B prefill, Metal reuses query and key loads across four
+The Qwen4 decode graph groups four output rows of compatible IQ4_XS and Q5_K
+attention projections. For 512-column IQ3_S expert projections it splits a
+SIMD group into two sets of 16 lanes and reduces each row separately.
+The final expert reduction combines resident and missing contributions in
+router order. Other shapes use the existing Metal operations.
+
+When a fresh single-sequence prefill starts with empty recurrent state and
+MTP off, the linear attention layers read one shared zero row and write their
+individual convolution and recurrent caches. For Qwen4-35B-A3B prefill,
+Metal reuses query and key loads across four
 independent recurrent state rows. The graph uses strided views of the
 combined linear attention projection. It fuses the four-stream gate and
 the weighted sum of eight experts to avoid large intermediate tensors.

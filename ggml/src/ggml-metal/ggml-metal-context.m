@@ -547,18 +547,17 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, count, 1, 1);
             ggml_metal_encoder_end_encoding(enc);
             ggml_metal_encoder_free(enc);
+            if (table) {
+                encode_ops(ctx, gf, map + 1, split, prev, 2*QWEN4_ROUTER_BYTES);
+            }
             [prev commit];
             [ctx->cmd_bufs_ext addObject:[prev retain]];
-            id<MTLCommandBuffer> ready;
-            if (table) {
-                id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
-                ready = [queue commandBufferWithUnretainedReferences];
-                encode_ops(ctx, gf, map + 1, split, ready, 2*QWEN4_ROUTER_BYTES);
-            } else {
+            id<MTLCommandBuffer> ready = prev;
+            if (!table) {
                 ready = encode_range(ctx, gf, map + 1, split, false);
+                [ready commit];
+                [ctx->cmd_bufs_ext addObject:[ready retain]];
             }
-            [ready commit];
-            [ctx->cmd_bufs_ext addObject:[ready retain]];
             uint64_t epoch = 0;
             void * data = split < end ? gf->nodes[split]->src[0]->data : NULL;
             void * ticket = les_io_lookup(data, &epoch);

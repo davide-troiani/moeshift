@@ -7188,6 +7188,7 @@ template<
     short DK,       // K head size
     short DV,       // V head size
     short NE = 4,   // head elements per thread
+    bool sparse = false,
     short Q  = OP_FLASH_ATTN_EXT_VEC_NQPSG,  // queries per threadgroup
     short C  = OP_FLASH_ATTN_EXT_VEC_NCPSG>  // cache items per threadgroup
 kernel void kernel_flash_attn_ext_vec(
@@ -7203,6 +7204,7 @@ kernel void kernel_flash_attn_ext_vec(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    static_assert(!sparse || NE == 1, "sparse attention requires one cache cell per SIMD group");
     static_assert(DK % 32 == 0, "DK must be divisible by 32");
     static_assert(DV % 32 == 0, "DV must be divisible by 32");
 
@@ -7347,8 +7349,27 @@ kernel void kernel_flash_attn_ext_vec(
                 continue;
             }
 
-            // Q*K^T
-            {
+            // The one-row Qwen4 indexer leaves only a subset of cache cells visible.
+            // Walk that subset in ascending order for both dot products.
+            const uint visible = sparse ? simd_sum(as_type<ushort>(sm[tiisg]) == 0xfc00 ? 0u : (1u << tiisg)) : 0;
+            if (sparse) {
+                qk_t score = 0;
+                for (uint bits = visible; bits; bits &= bits - 1) {
+                    const short cc = ctz(bits);
+                    device const kd4_t * pk = (device const kd4_t *) (k + (ic + cc)*args.nb11);
+                    qk_t acc = 0;
+                    FOR_UNROLL (short ii = 0; ii < DK4/NL; ++ii) {
+                        const short i = ii*NL + tx;
+                        k4_t mk;
+                        deq_k_t4(pk + i/nl_k, i%nl_k, mk);
+                        acc += dot((float4) mk, (float4) sq4[i]);
+                    }
+                    acc = simd_sum(acc);
+                    if (tx == cc) score = acc;
+                }
+                ss[tx] = fma(score, args.scale, (qk_t) sm[tx]);
+            } else {
+                // Q*K^T
                 device      const k4_t * pk4 = (device const k4_t *) (k + ic*args.nb11);
                 threadgroup const q4_t * pq4 = sq4;
 
@@ -7458,10 +7479,23 @@ kernel void kernel_flash_attn_ext_vec(
             {
                 o4_t lo[DV4/NL];
                 FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
-                    lo[ii] = 0.0f;
+                    // Seed the running sum before skipping masked rows. This preserves the
+                    // accumulation order of the unrolled Q8_0 vector kernel on Apple GPUs.
+                    lo[ii] = sparse ? so4[ii*NL] : o4_t(0.0f);
                 }
 
-                if (is_same<vd4_t, v4_t>::value) {
+                if (sparse) {
+                    for (uint bits = visible; bits; bits &= bits - 1) {
+                        const short cc = ctz(bits);
+                        device const vd4_t * pv = (device const vd4_t *) (v + (ic + cc)*args.nb21);
+                        FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
+                            const short i = ii*NL + tx;
+                            v4_t mv;
+                            deq_v_t4(pv + i/nl_v, i%nl_v, mv);
+                            lo[ii] += o4_t(float4(mv)*float4(ss[cc]));
+                        }
+                    }
+                } else if (is_same<vd4_t, v4_t>::value) {
                     device const v4_t * pv4 = (device const v4_t *) (v + ic*args.nb21);
 
                     pv4 += ty*NS20/4 + tx;
@@ -7527,7 +7561,8 @@ kernel void kernel_flash_attn_ext_vec(
 
                 if ((DV4/NL % NW == 0) || ty == 0) {
                     FOR_UNROLL (short ii = 0; ii < DV4/NL; ++ii) {
-                        so4[ii*NL] += lo[ii];
+                        if (sparse) so4[ii*NL] = lo[ii];
+                        else        so4[ii*NL] += lo[ii];
                     }
                 }
             }
@@ -7718,6 +7753,7 @@ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk256_dv256")]] kernel flas
 template [[host_name("kernel_flash_attn_ext_vec_q4_1_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_1, 8, dequantize_q4_1_t4, block_q4_1,  8, dequantize_q4_1_t4, 256, 256, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_0_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_0, 8, dequantize_q5_0_t4, block_q5_0,  8, dequantize_q5_0_t4, 256, 256, 1>;
 template [[host_name("kernel_flash_attn_ext_vec_q5_1_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q5_1, 8, dequantize_q5_1_t4, block_q5_1,  8, dequantize_q5_1_t4, 256, 256, 1>;
+template [[host_name("kernel_qwen4_sparse_vec")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 256, 256, 1, true>;
 template [[host_name("kernel_flash_attn_ext_vec_q8_0_dk256_dv256")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q8_0, 8, dequantize_q8_0_t4, block_q8_0,  8, dequantize_q8_0_t4, 256, 256, 1>;
 
 template [[host_name("kernel_flash_attn_ext_vec_f32_dk320_dv256")]]  kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES_F32, float4,     1, dequantize_f32_t4,  float4,      1, dequantize_f32_t4,  320, 256, 2>;
@@ -8497,7 +8533,7 @@ void kernel_mul_mv_q5_K_f32_impl(
     }
 }
 
-[[host_name("kernel_mul_mv_q5_K_f32")]]
+template<int rows>
 kernel void kernel_mul_mv_q5_K_f32(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
@@ -8507,8 +8543,12 @@ kernel void kernel_mul_mv_q5_K_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
-    kernel_mul_mv_q5_K_f32_impl<N_R0_Q5_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    kernel_mul_mv_q5_K_f32_impl<rows, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
+
+typedef decltype(kernel_mul_mv_q5_K_f32<N_R0_Q5_K>) kernel_mul_mv_q5_K_f32_t;
+template [[host_name("kernel_mul_mv_q5_K_f32")]] kernel kernel_mul_mv_q5_K_f32_t kernel_mul_mv_q5_K_f32<N_R0_Q5_K>;
+template [[host_name("kernel_mul_mv_q5_K_f32_qwen4")]] kernel kernel_mul_mv_q5_K_f32_t kernel_mul_mv_q5_K_f32<4>;
 
 template<int nr0, typename args_t>
 void kernel_mul_mv_q6_K_f32_impl(
@@ -8959,7 +8999,7 @@ kernel void kernel_mul_mv_iq3_xxs_f32(
     kernel_mul_mv_iq3_xxs_f32_impl<N_R0_IQ3_XXS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
-template<int nr0, typename args_t>
+template<int nr0, typename args_t, bool packed = false, bool halves = false>
 void kernel_mul_mv_iq3_s_f32_impl(
         args_t args,
         device const char * src0,
@@ -8977,12 +9017,13 @@ void kernel_mul_mv_iq3_s_f32_impl(
     const int r1 = tgpig.y;
     const int im = tgpig.z;
 
-    const int first_row = (r0 * NSG + sgitg) * nr0;
+    const int first_row = (r0 * NSG + sgitg) * nr0 * (halves ? 2 : 1);
+    const int row_base = first_row + (halves ? (tiisg/16)*nr0 : 0);
 
     const uint i12 = im%FC_mul_mv_ne12;
     const uint i13 = im/FC_mul_mv_ne12;
 
-    const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset0 = row_base*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
     device const block_iq3_s * x = (device const block_iq3_s *) (src0 + offset0);
@@ -8994,14 +9035,14 @@ void kernel_mul_mv_iq3_s_f32_impl(
     const int nb32 = nb * (QK_K / 32);
 
     threadgroup uint32_t * svalues = (threadgroup uint32_t *) shmem;
-    {
+    if (!packed) {
         int nval = 8;
         int pos  = (32*sgitg + tiisg)*nval;
         for (int i = 0; i < nval; ++i) svalues[pos + i] = iq3s_grid[pos + i];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const int ix = tiisg;
+    const int ix = halves ? tiisg%16 : tiisg;
 
     device const float * y4 = y + 32 * ix;
 
@@ -9026,13 +9067,24 @@ void kernel_mul_mv_iq3_s_f32_impl(
 
             float2 sum = {0};
             for (short l = 0; l < 4; ++l) {
-                const threadgroup uint32_t * table1 = qh[0] & kmask_iq2xs[2*l+0] ? svalues + 256 : svalues;
-                const threadgroup uint32_t * table2 = qh[0] & kmask_iq2xs[2*l+1] ? svalues + 256 : svalues;
-                const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(table1 + qs[2*l+0]);
-                const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(table2 + qs[2*l+1]);
-                for (short j = 0; j < 4; ++j) {
-                    sum[0] += yl[8*l + j + 0] * grid1[j] * select(1, -1, signs[l] & kmask_iq2xs[j+0]);
-                    sum[1] += yl[8*l + j + 4] * grid2[j] * select(1, -1, signs[l] & kmask_iq2xs[j+4]);
+                if (packed) {
+                    const int ia = qs[2*l] + ((qh[0] << (8-2*l)) & 256);
+                    const int ib1 = qs[2*l+1] + ((qh[0] << (7-2*l)) & 256);
+                    constant uint8_t * grid1 = (constant uint8_t *)(iq3s_grid + ia);
+                    constant uint8_t * grid2 = (constant uint8_t *)(iq3s_grid + ib1);
+                    for (short j = 0; j < 4; ++j) {
+                        sum[0] += yl[8*l + j + 0] * grid1[j] * select(1, -1, signs[l] & kmask_iq2xs[j+0]);
+                        sum[1] += yl[8*l + j + 4] * grid2[j] * select(1, -1, signs[l] & kmask_iq2xs[j+4]);
+                    }
+                } else {
+                    const threadgroup uint32_t * table1 = qh[0] & kmask_iq2xs[2*l+0] ? svalues + 256 : svalues;
+                    const threadgroup uint32_t * table2 = qh[0] & kmask_iq2xs[2*l+1] ? svalues + 256 : svalues;
+                    const threadgroup uint8_t * grid1 = (const threadgroup uint8_t *)(table1 + qs[2*l+0]);
+                    const threadgroup uint8_t * grid2 = (const threadgroup uint8_t *)(table2 + qs[2*l+1]);
+                    for (short j = 0; j < 4; ++j) {
+                        sum[0] += yl[8*l + j + 0] * grid1[j] * select(1, -1, signs[l] & kmask_iq2xs[j+0]);
+                        sum[1] += yl[8*l + j + 4] * grid2[j] * select(1, -1, signs[l] & kmask_iq2xs[j+4]);
+                    }
                 }
             }
             sumf[row] += d * (sum[0] + sum[1]);
@@ -9050,9 +9102,16 @@ void kernel_mul_mv_iq3_s_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
-            dst_f32[first_row + row] = sum_all;
+        if (halves) {
+            float a = simd_sum(tiisg < 16 ? sumf[row] : 0.0f);
+            float b = simd_sum(tiisg < 16 ? 0.0f : sumf[row]);
+            if (tiisg == 0) {
+                dst_f32[first_row + row] = a;
+                dst_f32[first_row + nr0 + row] = b;
+            }
+        } else {
+            float sum_all = simd_sum(sumf[row]);
+            if (tiisg == 0) dst_f32[first_row + row] = sum_all;
         }
     }
 }
@@ -9598,7 +9657,7 @@ void kernel_mul_mv_iq4_xs_f32_impl(
     }
 }
 
-[[host_name("kernel_mul_mv_iq4_xs_f32")]]
+template<int rows>
 kernel void kernel_mul_mv_iq4_xs_f32(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
@@ -9609,8 +9668,12 @@ kernel void kernel_mul_mv_iq4_xs_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
-    kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    kernel_mul_mv_iq4_xs_f32_impl<rows, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
+
+typedef decltype(kernel_mul_mv_iq4_xs_f32<N_R0_IQ4_XS>) kernel_mul_mv_iq4_xs_f32_t;
+template [[host_name("kernel_mul_mv_iq4_xs_f32")]] kernel kernel_mul_mv_iq4_xs_f32_t kernel_mul_mv_iq4_xs_f32<N_R0_IQ4_XS>;
+template [[host_name("kernel_mul_mv_iq4_xs_f32_qwen4")]] kernel kernel_mul_mv_iq4_xs_f32_t kernel_mul_mv_iq4_xs_f32<4>;
 
 template<int NR0, typename args_t>
 void kernel_mul_mv_nvfp4_f32_impl(
@@ -11067,6 +11130,8 @@ template [[host_name("kernel_mul_mv_id_iq1_m_f32")]]   kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq2_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_impl<N_R0_IQ2_XXS>>>;
 template [[host_name("kernel_mul_mv_id_iq2_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xs_f32_impl <N_R0_IQ2_XS>>>;
 template [[host_name("kernel_mul_mv_id_iq3_xxs_f32")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_xxs_f32_impl<N_R0_IQ3_XXS>>>;
+template [[host_name("kernel_mul_mv_id_iq3_s_f32_down")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl<4, ggml_metal_kargs_mul_mv, true, true>>>;
+template [[host_name("kernel_mul_mv_id_iq3_s_f32_qwen4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl<4, ggml_metal_kargs_mul_mv, true>>>;
 template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl  <N_R0_IQ3_S>>>;
 template [[host_name("kernel_mul_mv_id_iq2_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_impl  <N_R0_IQ2_S>>>;
 template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_nl_f32_impl <N_R0_IQ4_NL>>>;
@@ -11468,6 +11533,21 @@ kernel void kernel_qwen4_moe8(
     out[pos.y*512 + pos.x] = mixed;
 }
 
+kernel void kernel_qwen4_merge8(
+        device const float4 * ready,
+        device const float  * weights,
+        device       float4 * out,
+        device const float4 * late,
+        uint pos [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    float4 mixed = 0;
+    FOR_UNROLL (ushort c = 0; c < 8; ++c) {
+        const uint i = c*512 + pos;
+        mixed += (ready[i] + late[i])*weights[c];
+    }
+    out[pos] = mixed;
+}
+
 // The injection weights can be the last four rows of a wider projection.
 kernel void kernel_qwen4_inject4(
         device const float4 * residual,
@@ -11483,6 +11563,14 @@ kernel void kernel_qwen4_inject4(
         const float gate = 1.0f / (1.0f + exp(-0.25f * inject[pos.y*stride + c]));
         out[i] = residual[i] + x * (2.0f * gate);
     }
+}
+
+kernel void kernel_qwen4_scale_silu(
+        device const float4 * x,
+        device       float4 * out,
+        uint pos [[thread_position_in_grid]]) {
+    const float4 v = x[pos]*0.25f;
+    out[pos] = v/(1.0f + exp(-v));
 }
 
 // Four hyper-connection streams. Keep rounded products separate from the

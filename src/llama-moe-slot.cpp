@@ -892,6 +892,7 @@ install_timing start_demand(
             // 才确定，此处还是 0。在那边统一赋值，否则所有层会共用窗口起点 [0, W)，
             // 层间互相覆盖（曾经的实际 bug）。
             userdata[il] = { nullptr, (int) il };
+            if (n_enabled == 0) first_moe_layer = (int) il;
             n_enabled++;
             last_moe_layer = (int) il;
             if (state.pack_ok) {
@@ -904,6 +905,7 @@ install_timing start_demand(
                 }
             }
         }
+        if (first_moe_layer < 0) throw std::runtime_error("no enabled MoE layer for slot stride");
         size_t stride0 = 0;
         if (last_moe_layer >= 0) {
             stride0 = layers[(size_t) last_moe_layer].pack_bytes;
@@ -1043,7 +1045,7 @@ install_timing start_demand(
             } else {
                 moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                         n_dec, (int) (decode_window + prefetch_slots), (int) decode_window,
-                        (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+                        (int) prefetch_slots, layers[(size_t) first_moe_layer].dec_pack_ok ? "ok" : "off");
                 if (decode_aliases) {
                     moe_log("loop-cache: %d decode windows for %d visits", n_dec, n_dec + decode_aliases);
                 }
@@ -1471,7 +1473,7 @@ install_timing start_demand(
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
                 "(%.0f MiB，与 %d-slot 的 prefill 共享 bank 同处一块 base)",
                 (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-                (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+                (double) total * (double) layers[(size_t) first_moe_layer].pack_bytes / 1024.0 / 1024.0,
                 (int) n_slots);
     }
 
@@ -1982,7 +1984,7 @@ install_timing start_demand(
     // streaming the inner layers we can reuse its budget for read-ahead.
     void resize_prompt(bool ahead) {
         if (reading_prompt == ahead || !output_buffer) return;
-        auto buffer = layers[0].bindings.front().tensor->buffer;
+        auto buffer = layers[first_moe_layer].bindings.front().tensor->buffer;
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
         using ranges_fn = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
         auto ranges = (ranges_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
@@ -2508,6 +2510,7 @@ install_timing start_demand(
     const llama_model & model;
     int32_t n_expert;
     int32_t n_slots;
+    int first_moe_layer = -1;
     int n_enabled = 0;
     int n_pack_ok = 0;
     bool shared_bank = false;

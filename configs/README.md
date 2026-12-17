@@ -1,8 +1,8 @@
 # MoEShift configuration
 
-The wizard uses the following SSD presets. The [standard template](moeshift.json)
-contains the Qwen profiles. The [Inkling template](inkling-2-mini.json) is also
-available as a standalone config.
+The setup wizard uses the following SSD presets. The [standard template](moeshift.json)
+contains the Qwen profiles. The [Inkling template](inkling-2-mini.json) and
+[MiniCPM5 template](minicpm5.json) are also available as standalone configs.
 
 | Model ID and alias | Prefill slots | Protected slots per layer or visit |
 |---|---:|---:|
@@ -36,14 +36,14 @@ expert banks, growing KV buffers or the GPU keepalive.
 
 Both kinds of model configurations can coexist under `models`. Existing SSD model configurations need
 no migration. Architecture comes from the GGUF, not the alias: `moe-experts`
-requires `qwen4exp`, `qwen35moe` or `inkling2_loop` and a matching manifest. Invalid experts cause
+requires `qwen4exp`, `qwen35moe`, `inkling2_loop` or `minicpm5_moe` and a matching manifest. Invalid experts cause
 an error; the server never silently switches to ordinary loading.
 Qwen models may also use ordinary loading by omitting the expert settings.
 A full Qwen model may require substantially more memory than its SSD model configuration.
 
 See [architectures and verification status](../docs/supported-architectures.md).
-The wizard prepares experts for the three presets. Use the manual setup steps
-below to configure a model outside the wizard.
+The wizard prepares experts for its three presets. MiniCPM5 MoE is manual only;
+use the [MiniCPM5 configuration](minicpm5.json) and preparation steps below.
 
 ## Manual setup
 
@@ -115,6 +115,38 @@ Keep the 12-slot window, lookahead enabled with depth 3, 256 prefill slots,
 zero shared decode slots and `args.spec-type` set to `none`. The 30 extra
 slots over the six-slot preset add about 1.42 GB of expert storage. The
 packed path skips prediction work and reads missing experts on demand.
+
+## MiniCPM5-15B-A2.5B
+
+MiniCPM5 is configured manually and is not currently offered by the setup wizard.
+The [template](minicpm5.json) uses 160 prefill slots to cover all potentially
+selected experts during batched prefill, a 16-slot decode window for the 16
+active experts per layer, zero shared decode slots, and disables lookahead and
+protected slots. Preparing the experts needs about 14.44 GB of additional SSD
+space, on top of the original GGUF.
+
+Prepare experts from the model with the bundled Python extractor (included in
+the source tree and Homebrew package):
+
+```sh
+python3 tools/moe/experts.py extract \
+  --model /path/to/MiniCPM5-15B-A2.5B-Q8_0.gguf \
+  --out-dir /path/to/experts
+python3 tools/moe/experts.py verify \
+  --model /path/to/MiniCPM5-15B-A2.5B-Q8_0.gguf \
+  --experts /path/to/experts
+```
+
+Copy `minicpm5.json`, then replace the `model` and `moe-experts` paths with the
+local GGUF and prepared expert directory. A smaller context can reduce KV-cache
+memory; the template uses 4096. Launch a source build with:
+
+```sh
+build/bin/moeshift --config /path/to/minicpm5.json
+```
+
+This manual configuration requires a source build containing MiniCPM5 MoE
+support; current packaged releases may not include it.
 
 ## Images with Qwen4
 

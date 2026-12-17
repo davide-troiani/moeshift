@@ -245,6 +245,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_arcee(params);
         case LLM_ARCH_AFMOE:
             return new llama_model_afmoe(params);
+        case LLM_ARCH_MINICPM5_MOE:
+            return new llama_model_minicpm5_moe(params);
         case LLM_ARCH_ERNIE4_5:
             return new llama_model_ernie4_5(params);
         case LLM_ARCH_ERNIE4_5_MOE:
@@ -1229,7 +1231,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llm_arch_supports_les(arch)) {
-            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe or inkling2_loop");
+            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop or minicpm5_moe");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -2223,6 +2225,9 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
     }
     const int32_t base = moe_decode_window();
     out.assign((size_t) n_moe, base);
+    // Overrides count routed layers. Tensor and slot lookups use physical layer indices.
+    const size_t dense = arch == LLM_ARCH_MINICPM5_MOE ? hparams.n_layer_dense_lead : 0;
+    out.insert(out.begin(), dense, 0);
     if (base <= 0) {
         return out;                     // 未启用窗口
     }
@@ -2246,7 +2251,7 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
         p = end;
         if (il >= 0 && il < n_moe && w > 0) {
             const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used);
-            out[(size_t) il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
+            out[dense + (size_t) il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
         }
     }
     return out;
@@ -2865,6 +2870,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_AFMOE:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:

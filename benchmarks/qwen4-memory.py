@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure a fresh Qwen4 worker on long.json, including macOS peak physical footprint."""
+"""Measure Qwen4 on one fresh macOS worker, including peak physical footprint."""
 
 import argparse
 import ctypes
@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import math
+import statistics
 import sys
 
 from run import PAYLOADS, request, server
@@ -32,12 +33,8 @@ def peak_bytes(router):
     return usage[30]
 
 
-def benchmark(args):
-    payload = json.loads((PAYLOADS / 'long.json').read_text(encoding='utf-8'))
-    payload['model'] = args.model
-    with server(args, stdout=sys.stderr) as router:
-        result = request(args.port, '/v1/chat/completions', json.dumps(payload))
-        peak = peak_bytes(router)
+def measure(args, router, payload):
+    result = request(args.port, '/v1/chat/completions', json.dumps(payload))
     t = result['timings']
     text = result['choices'][0]['message']['content']
     if (t['cache_n'] or t.get('draft_n', 0) or t['prompt_n'] <= 0
@@ -48,13 +45,37 @@ def benchmark(args):
         raise ValueError('Expected an uncached, non-speculative, complete Qwen4 reply without a zero loop')
     if not all(math.isfinite(t[k]) and t[k] > 0 for k in ('prompt_per_second', 'predicted_per_second')):
         raise ValueError('Invalid server timings')
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if args.expect_sha256 and digest != args.expect_sha256:
+        raise ValueError(f'Unexpected response SHA-256 {digest}')
     return {
         'prompt_tokens': t['prompt_n'],
         'generated_tokens': t['predicted_n'],
         'prefill_tokens_per_second': t['prompt_per_second'],
         'decode_tokens_per_second': t['predicted_per_second'],
-        'worker_peak_physical_footprint_bytes': peak,
-        'response_sha256': hashlib.sha256(text.encode()).hexdigest(),
+        'worker_peak_physical_footprint_bytes': peak_bytes(router),
+        'response_sha256': digest,
+    }
+
+
+def benchmark(args):
+    payload = json.loads((PAYLOADS / f'{args.prompt}.json').read_text(encoding='utf-8'))
+    payload['model'] = args.model
+    if args.checkpoints:
+        payload['cache_prompt'] = True
+    if args.max_tokens is not None:
+        payload['max_tokens'] = args.max_tokens
+    with server(args, stdout=sys.stderr) as router:
+        first = measure(args, router, payload)
+        if args.runs is None:
+            return first
+        runs = [measure(args, router, payload) for _ in range(args.runs)]
+    return {
+        'warmup': first,
+        'runs': runs,
+        'median': {key: statistics.median(r[key] for r in runs)
+                   for key in ('prefill_tokens_per_second', 'decode_tokens_per_second')},
+        'worker_peak_physical_footprint_bytes': max(r['worker_peak_physical_footprint_bytes'] for r in [first, *runs]),
     }
 
 
@@ -64,7 +85,16 @@ def main():
     parser.add_argument('--config', help='Optional MoEShift JSON configuration')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--model', default='qwen4-35b-a3b-rco-gsq-iq3-xxs')
+    parser.add_argument('--prompt', choices=('short', 'long'), default='long')
+    parser.add_argument('--max-tokens', type=int, help='Require this many generated tokens')
+    parser.add_argument('--runs', type=int, help='Measure N runs after one warmup on the same worker')
+    parser.add_argument('--checkpoints', action='store_true', help='Enable cache_prompt on a single fresh request')
+    parser.add_argument('--expect-sha256', help='Require this UTF-8 response hash on every request')
     args = parser.parse_args()
+    if args.runs is not None and (args.runs < 1 or args.checkpoints):
+        parser.error('--runs requires a positive count and uncached prompts')
+    if args.max_tokens is not None and args.max_tokens < 1:
+        parser.error('--max-tokens must be positive')
     if sys.platform != 'darwin' or not 1 <= args.port <= 65535:
         parser.error('Requires macOS and a port in 1..65535')
     try:

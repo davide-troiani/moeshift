@@ -101,6 +101,21 @@ The [Qwen4 benchmarks](../README.md#tests-and-benchmarks) used this model with
 `args.threads` set to `10`, `env.LLAMA_MOE_PROTECTED_SLOTS` set to `14` and
 `env.LLAMA_MOE_QUIET` set to `0` for diagnostics.
 
+For faster decode with a larger expert cache, change these two entries in
+the Qwen4 model's existing `env` object.
+
+```json
+{
+  "LLAMA_MOE_PROTECTED_SLOTS": 36,
+  "LLAMA_MOE_PREFETCH_READ": 0
+}
+```
+
+Keep the 12-slot window, lookahead enabled with depth 3, 256 prefill slots,
+zero shared decode slots and `args.spec-type` set to `none`. The 30 extra
+slots over the six-slot preset add about 1.42 GB of expert storage. The
+packed path skips prediction work and reads missing experts on demand.
+
 ## Images with Qwen4
 
 Download [the Qwen4-35B-A3B BF16 vision projector](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/mmproj-Qwen4-35B-A3B-BF16.gguf).

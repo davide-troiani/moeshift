@@ -98,29 +98,6 @@ These are warm-run measurements under your stated conditions, not cold-storage
 benchmarks. Other applications can stay open; avoid other requests to MoEShift
 while measuring so queue time does not distort the results.
 
-## Qwen4 worker memory on macOS
-
-For a single local measurement with a fresh worker, run the following command
-from the repository root with the Qwen4-35B-A3B IQ3_XXS profile configured.
-
-```sh
-python3 -B benchmarks/qwen4-memory.py --port 18593
-```
-
-This check uses the local Release binary and the normal configuration. Override
-them with `--binary` and `--config`. Only the model ID in `long.json` is replaced
-in memory (default `qwen4-35b-a3b-rco-gsq-iq3-xxs`, override with `--model`).
-It requires an uncached 512-token answer and rejects repeated runs of zeros.
-The JSON on stdout includes server prefill and decode rates, token counts,
-a SHA-256 digest of the response text and the worker's lifetime peak physical
-footprint in bytes. Server logs go to stderr. The digest can detect a change
-in text but cannot establish equality of all logits.
-
-The peak comes from macOS `proc_pid_rusage` (`ri_lifetime_max_phys_footprint`)
-and includes worker startup. It excludes the router and does not measure total
-system RAM. Clean GGUF pages can occupy the file cache without being charged
-to the worker's footprint.
-
 ## Manual curl alternative
 
 With MoEShift already running on port 8080, each script makes one request:

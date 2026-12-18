@@ -62,6 +62,8 @@ starts a localhost server that handles one inference request at a time.
 | Qwen4-35B-A3B · GSQ-RCO IQ3_XXS | 70 GB | `qwen4-35b-a3b-rco-gsq-iq3-xxs` |
 | Qwen 3.8 Flash Next (125B) | 120 GB | `qwen-3.8-flash-next-rco-gsq-iq3-xxs` |
 | Inkling 2 Mini (26B) | 34 GB | `inkling-2-mini` |
+| Qwen4-35B-A3B · GSQ-RCO IQ3_XXS + Unsloth IQ4_NL n-gram table, 64K | 40 GB | `qwen4-35b-a3b-rco-gsq-iq3-xxs-unsloth-ple` |
+| Qwen4-35B-A3B · same files, 96K context, prompt cache off | 40 GB (shared) | `qwen4-35b-a3b-rco-gsq-iq3-xxs-unsloth-ple` |
 
 In OpenCode or another OpenAI-compatible client, set the base URL to
 `http://127.0.0.1:8080/v1` and select the model ID you configured.

@@ -163,7 +163,8 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(args["moe-experts"], str(managed / "experts"))
 
     def test_inkling_menu_order_and_default_config(self):
-        self.assertEqual([p.arch for p in setup.PRESETS], ["qwen4exp", "qwen4exp", "inkling2_loop"])
+        self.assertEqual([p.arch for p in setup.PRESETS],
+                         ["qwen4exp", "qwen4exp", "inkling2_loop", "qwen4exp", "qwen4exp"])
         preset = self.fixture(2)
         model = self.source / preset.files[0][0]
         self.mock("onboarding.can_resolve", return_value=False)
@@ -177,8 +178,57 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(json.loads(self.config.read_text()), expected)
         self.assertTrue((folder / "manifest.json").is_file())
 
+    def test_unsloth_table_presets_share_library_and_set_context(self):
+        sizes = {}
+        for index, ctx, cache in ((3, 65536, None), (4, 98304, 0)):
+            with self.subTest(index=index):
+                preset = self.fixture(index)
+                self.assertEqual(preset.source(0)[0], "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF")
+                self.assertEqual(preset.source(1), setup.UNSLOTH_SOURCE)
+                first = self.source / preset.local_name(0)
+                self.mock("onboarding.can_resolve", return_value=False)
+                self.mock("onboarding.download", side_effect=AssertionError("offline"))
+                self.config.unlink(missing_ok=True)
+                with patch("onboarding.choose", return_value=index) as menu, \
+                     patch("builtins.input", return_value=str(first)):
+                    self.assertTrue(setup.wizard(self.config, False))
+                self.assertIn("Unsloth IQ4_NL", menu.call_args.args[1][index])
+                models = json.loads(self.config.read_text())["models"]
+                self.assertEqual(list(models), [preset.alias])
+                args = models[preset.alias]["args"]
+                self.assertEqual(args["alias"], preset.alias)
+                self.assertEqual(args["ctx-size"], ctx)
+                self.assertEqual(args.get("cache-ram"), cache)
+                self.assertEqual(args["moe-prefill-bank"], 256)
+                self.assertEqual(Path(args["moe-experts"]).parent, preset.folder())
+                sizes[index] = preset.total_gb
+        self.assertEqual(setup.PRESETS[3].folder(), setup.PRESETS[4].folder())
+        self.assertLess(sizes[3], setup.PRESETS[0].total_gb)
+
+    def test_download_uses_each_file_source(self):
+        preset = self.fixture(3)
+        calls = []
+
+        def fake_hf(hf, repo, remote, stage, size, revision):
+            calls.append((repo, remote, revision))
+            out = stage / remote
+            out.parent.mkdir(parents=True, exist_ok=True)
+            index = [r for r, _ in preset.files].index(remote)
+            shutil.copyfile(self.source / preset.local_name(index), out)
+            return True
+
+        folder = self.home / "library"
+        folder.mkdir()
+        with patch("shutil.which", return_value="/fake/hf"), patch("onboarding.hf_download", side_effect=fake_hf):
+            setup.download(preset, folder)
+        self.assertEqual(calls, [(*preset.source(i)[:1], remote, preset.source(i)[1])
+                                 for i, (remote, _) in enumerate(preset.files)])
+        self.assertEqual(calls[1][0], "unsloth/Qwen4-35B-A3B-GGUF")
+        for i in range(len(preset.files)):
+            self.assertTrue((folder / preset.local_name(i)).is_file())
+
     def test_wrong_preset_and_space(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         path = self.source / preset.files[0][0]
         with self.assertRaisesRegex(ValueError, "architecture"):
             setup.validate_shard(path, replace(preset, arch="wrong"), 0)
@@ -259,7 +309,7 @@ print("reconstructing file: 50%|###| 4.10kB / 8.20kB", flush=True)
                     self.assertEqual((folder / name).read_bytes(), (self.source / name).read_bytes())
 
     def test_temporary_hf_install_failure_cleanup(self):
-        preset = self.fixture(-1)
+        preset = self.fixture(2)
         dest = self.home / "library"
         dest.mkdir()
         responses = []

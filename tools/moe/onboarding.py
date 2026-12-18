@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import errno
 import fcntl
 import hashlib
@@ -44,14 +45,45 @@ class Preset:
     template: str | None = None
     revision: str = "main"
     shard_names: tuple[str, ...] = ()
+    # Optional (repo, revision) per file, for sets assembled from two repositories.
+    sources: tuple[tuple[str, str] | None, ...] = ()
+    # Presets that differ only in runtime settings can share one library folder.
+    library: str | None = None
+    profile: str | None = None
+    args: tuple[tuple[str, object], ...] = ()
+    label: str | None = None
 
     def local_name(self, index: int) -> str:
         return self.shard_names[index] if self.shard_names else Path(self.files[index][0]).name
+
+    def source(self, index: int) -> tuple[str, str]:
+        if index < len(self.sources) and self.sources[index]:
+            return self.sources[index]
+        return self.repo, self.revision
+
+    def folder(self) -> Path:
+        return Path.home() / ".moeshift/models" / (self.library or self.alias)
 
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "moeshift.json"
 QWEN4 = "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS"
 FLASH = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS"
+# Unsloth's IQ4_NL n-gram table: 11.5 GB instead of 41 GB, same split slot (2 of 2).
+# Its README reports a 0.076 relative RMSE against the BF16 table.
+UNSLOTH_TABLE = ("UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf", 11_520_258_240)
+UNSLOTH_SOURCE = ("unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad")
+
+
+def qwen4_unsloth_table(label, **args):
+    return Preset("qwen4-35b-a3b-rco-gsq-iq3-xxs-unsloth-ple", "IQ3_XXS",
+                  "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "qwen4exp",
+                  ((f"{QWEN4}-00001-of-00002.gguf", 15_537_914_144), UNSLOTH_TABLE), 12_561_940_480, 40,
+                  revision="5ad37d0645bfce69cab202c1077fad1243e25bed",
+                  shard_names=(f"{QWEN4}-00001-of-00002.gguf", f"{QWEN4}-00002-of-00002.gguf"),
+                  sources=(None, UNSLOTH_SOURCE), profile="qwen4-35b-a3b-rco-gsq-iq3-xxs",
+                  args=tuple(args.items()), label=label)
+
+
 PRESETS = (
     Preset("qwen4-35b-a3b-rco-gsq-iq3-xxs", "IQ3_XXS",
            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "qwen4exp",
@@ -67,6 +99,10 @@ PRESETS = (
            "unsloth/Inkling-2-Mini-GGUF", "inkling2_loop",
            (("Inkling-2-Mini-UD-Q4_K_XL.gguf", 17_629_760_736),), 15_797_846_016, 34,
            template="inkling-2-mini.json", revision="8078d149286eec7193795413b9e0643da6d11fa1"),
+    qwen4_unsloth_table("Unsloth IQ4_NL n-gram table · 64K context"),
+    # Without the prompt cache, 96K fits a 16 GB Mac; a single slot still reuses its own prefix.
+    qwen4_unsloth_table("Unsloth IQ4_NL n-gram table · 96K context, prompt cache off",
+                        **{"ctx-size": 98304, "cache-ram": 0}),
 )
 
 
@@ -352,7 +388,7 @@ def download(preset, folder):
                     marker.touch()
                 if stage.is_symlink() or not marker.is_file():
                     raise ValueError(f"Cannot use an existing unmanaged folder for hf: {stage}")
-                if hf_download(hf, preset.repo, remote, stage, size, preset.revision):
+                if hf_download(hf, preset.source(i)[0], remote, stage, size, preset.source(i)[1]):
                     downloaded = stage / remote
                     validate_shard(downloaded, preset, i)
                     downloaded.rename(target)
@@ -364,7 +400,8 @@ def download(preset, folder):
                 # hf and HTTPS partials have different formats. Retain the hf cache for a later retry.
                 check_space(folder, sum(s for _, path, _, s in pending if not path.exists())
                             + (0 if (folder / "experts").exists() else preset.expert_bytes))
-            direct_download(f"https://huggingface.co/{preset.repo}/resolve/{preset.revision}/{remote}?download=true",
+            repo, revision = preset.source(i)
+            direct_download(f"https://huggingface.co/{repo}/resolve/{revision}/{remote}?download=true",
                             target, size, lambda part: validate_shard(part, preset, i))
 
 
@@ -454,7 +491,8 @@ def save_config(path, config, original):
 
 def select_source(preset, folder, online):
     heading("02 / 03    Model files")
-    print(f"Library   {folder}\nSource    https://huggingface.co/{preset.repo}")
+    repos = dict.fromkeys(preset.source(i)[0] for i in range(len(preset.files)))
+    print(f"Library   {folder}\nSource    " + "\n          ".join(f"https://huggingface.co/{r}" for r in repos))
     managed = [folder / preset.local_name(i) for i in range(len(preset.files))]
     found = {}
     conflicts = []
@@ -497,7 +535,8 @@ def wizard(config_path, repair):
         online = can_resolve()
         if not online:
             print("Cannot resolve huggingface.co. Local files work offline. Check your DNS, VPN or firewall.")
-        choices = [f"{p.repo} · {p.quantization} · requires {p.total_gb} GB on disk" for p in PRESETS]
+        choices = [f"{p.repo} · {p.quantization}{' + ' + p.label if p.label else ''} · requires {p.total_gb} GB on disk"
+                   for p in PRESETS]
         choices.append("Manual configuration")
         if not online:
             choices.append("Retry connection")
@@ -513,15 +552,16 @@ def wizard(config_path, repair):
             return False
         preset = PRESETS[selection]
         config = json.loads(TEMPLATE.with_name(preset.template).read_text()) if preset.template else default_config
-        folder = Path.home() / ".moeshift/models" / preset.alias
+        folder = preset.folder()
         folder.mkdir(parents=True, exist_ok=True)
         model = select_source(preset, folder, online)
         if model is not None:
             break
     heading("03 / 03    Prepare and check experts")
     dest = prepare(preset, model, folder)
-    profile = config["models"][preset.alias]
-    profile["args"].update({"model": str(model), "moe-experts": str(dest)})
+    profile = copy.deepcopy(config["models"][preset.profile or preset.alias])
+    profile["args"].update(dict(preset.args))
+    profile["args"].update({"model": str(model), "moe-experts": str(dest), "alias": preset.alias})
     config["models"] = {preset.alias: profile}
     save_config(config_path, config, original)
     print(f"Configuration saved to {config_path}\nStarting the local server…", flush=True)

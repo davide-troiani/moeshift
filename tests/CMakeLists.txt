@@ -192,6 +192,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
     llama_build_and_test(test-llama-archs.cpp)
+    if (GGML_METAL AND APPLE)
+        llama_test(test-llama-archs NAME test-les-streaming LABEL backend ARGS --test-les -s 27)
+    endif()
+    llama_build(test-moe-topology.cpp)
+    target_include_directories(test-moe-topology PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    llama_test(test-moe-topology)
 endif()
 
 llama_build_and_test(test-chat-peg-parser.cpp peg-parser/simple-tokenize.cpp)

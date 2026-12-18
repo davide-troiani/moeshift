@@ -16,16 +16,29 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
     // c≈96 就饱和），均匀分配会让冷层浪费 slot。逐层宽度由 LLAMA_MOE_LAYER_WINDOWS
     // 指定，见 llama_model::moe_layer_windows()。
     k_pf = model.moe_prefetch_slots();
-    layer_c = model.moe_layer_windows();   // 下标 = MoE 层序号
+    layer_c = model.moe_layer_windows();   // 下标 = MoE 槽层序号（moe_slot_layers()）
     dec_enabled = dec_c > 0 && !layer_c.empty();
     // 某个 MoE 层序号对应的总宽度（c_il + K）
     prefill_cap = model.moe_slot_bank_size();
 
-    decode_owner.resize(model.hparams.n_layer);
-    decode_width.resize(model.hparams.n_layer);
-    for (int il = 0; il < int(model.hparams.n_layer); ++il) {
+    const int n_slot_layers = (int) model.moe_slot_layers().size();
+    const int64_t max_window = std::min<int64_t>(prefill_cap, 1024);
+    decode_owner.resize(n_slot_layers);
+    decode_width.resize(n_slot_layers);
+    for (int il = 0; il < n_slot_layers; ++il) {
+        const int64_t width = width_of(il);
+        if (width > max_window) {
+            throw std::runtime_error(format(
+                "MoE decode window for slot layer %d requires %lld slots (cache + lookahead%s), "
+                "but the slot bank and Metal limit allow at most %lld; reduce "
+                "LLAMA_MOE_DECODE_WINDOW, LLAMA_MOE_LAYER_WINDOWS, "
+                "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH, or "
+                "LLAMA_MOE_PROTECTED_SLOTS",
+                il, (long long) width, width > layer_c[il] + k_pf ? " + protected cache" : "",
+                (long long) max_window));
+        }
         decode_owner[il] = il;
-        decode_width[il] = width_of(il);
+        decode_width[il] = width;
     }
     if (model.arch == LLM_ARCH_INKLING2_LOOP && dec_enabled &&
             std::all_of(decode_width.begin(), decode_width.end(), [](int64_t width) { return width > 15; }) &&
@@ -33,7 +46,7 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
         // Repeated visits spend their existing decode slots on one copy of each expert.
         std::vector<int> first_visit(model.hparams.n_layer, -1);
         const int64_t cap = std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024});
-        for (int il = 0; il < int(model.hparams.n_layer); ++il) {
+        for (int il = 0; il < n_slot_layers; ++il) {
             int & first = first_visit[model.moe_physical_layer(il)];
             if (first < 0) {
                 first = il;
@@ -52,10 +65,13 @@ llama_moe_tensor_loader::llama_moe_tensor_loader(llama_model_base & model, llama
     const auto name_for_visit = [&](int fi, int il) {
         return tn(fam_ids[fi], "weight", model.moe_physical_layer(il)).str();
     };
-    // family -> (bytes_per_expert -> 层号升序)
-    const uint32_t n_layers = model.hparams.n_layer -
-            (model.arch == LLM_ARCH_QWEN4EXP ? model.hparams.nextn_predict_layers : 0);
-    for (int il = 0; il < (int) n_layers; ++il) {
+    // family -> (bytes_per_expert -> 槽层号升序)
+    for (int il = 0; il < n_slot_layers; ++il) {
+        if (model.arch == LLM_ARCH_QWEN4EXP &&
+            model.moe_physical_layer(il) >= int(model.hparams.n_layer - model.hparams.nextn_predict_layers)) {
+            // The draft context uses its own resident expert weights.
+            continue;
+        }
         for (int fi = 0; fi < 4; ++fi) {
             const auto * e = model.moe_experts_entry(name_for_visit(fi, il).c_str());
             if (e) {
@@ -205,7 +221,7 @@ void llama_moe_tensor_loader::finish() {
         int overlay_width = 0;
         if (llm_arch_supports_les(model.arch) && dec_enabled &&
             !std::getenv("LLAMA_LES_DECODE_BANK") && shared_prefill) {
-            overlay_width = 512;
+            overlay_width = (int) std::min<int64_t>(512, prefill_cap);
             for (int fi = 0; fi < 4; ++fi) for (const auto & kv : groups[fi]) {
                 size_t stride_sum = 0;
                 for (int il : kv.second) stride_sum += tensor_for_visit(fi, il)->nb[2];
@@ -213,8 +229,15 @@ void llama_moe_tensor_loader::finish() {
                 GGML_ASSERT(stride_sum > 0);
                 overlay_width = std::min(overlay_width, int(ggml_nbytes(base) / stride_sum));
             }
-            for (int il = 0; il < int(model.hparams.n_layer); ++il)
-                GGML_ASSERT(overlay_width >= width_of(il));
+            for (int il = 0; il < int(model.moe_slot_layers().size()); ++il) {
+                if (overlay_width < width_of(il)) {
+                    // Keep legal per-layer windows even when the historical overlay
+                    // allocation cannot hold the widest window; regular views below
+                    // reserve the required decode bytes explicitly.
+                    overlay_width = 0;
+                    break;
+                }
+            }
             LLAMA_LOG_INFO("moeshift: phase-overlay: %d slots/layer in unchanged allocations\n", overlay_width);
         }
         size_t resident = 0;
@@ -279,7 +302,7 @@ void llama_moe_tensor_loader::finish() {
                 // 组内非组长的张量先转成 base 的 view —— 不这么做它们会真的分配内存，
                 // RAM 会变成「每组 base + 组内层数 × prefill 容量」。
                 for (size_t j = 1; j < members.size(); ++j) {
-                    ggml_tensor * t = model.layers[members[j]].*fams[fi].pf;
+                    ggml_tensor * t = slot_layers[members[j]].*fams[fi].pf;
                     if (t) {
                         ml.alias_expert_slot_tensor(t, base);
                     }
@@ -288,7 +311,7 @@ void llama_moe_tensor_loader::finish() {
                 // 组长的张量就是 base 本身（ne[2] = 组的容量），必须换成 view 才能进图：
                 // 否则 base 的 ne[2] 可能 > 1024，Metal 的 mul_mat_id 会断言崩溃。
                 for (size_t j = 0; j < members.size(); ++j) {
-                    auto & L = model.layers[members[j]];
+                    auto & L = slot_layers[members[j]];
                     if (j == 0) {
                         const std::string orig = ggml_get_name(base);
                         ggml_set_name(base, (orig + ".base").c_str());

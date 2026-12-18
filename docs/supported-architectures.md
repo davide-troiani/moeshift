@@ -20,7 +20,7 @@ They can also load directly from GGUF, which may require much more memory.
 | Qwen4-35B-A3B — `qwen4exp` | GSQ-RCO IQ3_XXS | Available in the setup wizard. Short and long text prompts measured on Metal with packed SSD streaming, [selective weight mapping](../configs/README.md#selective-weight-mapping) and MTP off. PNG input with an F16 projector and [explicit MTP](les/qwen4-verification.md) on text were checked separately. |
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
 | Inkling 2 Mini — `inkling2_loop` | UD-Q4_K_XL | Available in the setup wizard. Short and long prompts tested with shared loop decode windows and prepared experts on Apple Silicon. See the [Inkling configuration](../configs/inkling-2-mini.json). |
-| MiniCPM5-15B-A2.5B — `minicpm5_moe` | Q8_0 | Q8_0 text completion and chat tested with SSD expert streaming on Metal on an M3 Pro. Chat output matched upstream llama.cpp b12847. Long-context behavior is not verified; see the [MiniCPM5 configuration](../configs/minicpm5.json). |
+| MiniCPM5-15B-A2.5B — `minicpm5_moe` | Q8_0 | SSD streaming tested on an M3 Pro with eight requests per setting and prompts up to 2456 tokens. Responses matched with decode lookahead off and with depth 3 on. Chat output matched upstream llama.cpp b12847. Longer contexts are unverified. See the [MiniCPM5 configuration](../configs/minicpm5.json). |
 
 Qwen3.6-35B-A3B (`qwen35moe`) and MiniCPM5-15B-A2.5B (`minicpm5_moe`)
 are available through manual configuration. MiniCPM5 requires manual expert

@@ -122,8 +122,13 @@ MiniCPM5 is configured manually and is not currently offered by the setup wizard
 The [template](minicpm5.json) uses 160 prefill slots to cover all potentially
 selected experts during batched prefill, a 16-slot decode window for the 16
 active experts per layer, zero shared decode slots, and disables lookahead and
-protected slots. Preparing the experts needs about 14.44 GB of additional SSD
-space, on top of the original GGUF.
+protected slots. To opt in to decode lookahead, set
+`LLAMA_MOE_LOOKAHEAD_PREFETCH=1` and `LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH=3`.
+Lookahead is off by default. Depth 3 reserves three additional slots per layer
+for predicted experts. Preparation needs about 14.44 GB of additional SSD space,
+on top of the original GGUF.
+Keep the template's Q8_0 K/V caches: regular CPU loading of the Q8_0 model
+produced nonfinite logits with F16 K/V on an M3 Pro.
 
 Prepare experts from the model with the bundled Python extractor (included in
 the source tree and Homebrew package):

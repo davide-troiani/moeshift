@@ -686,16 +686,20 @@ struct llama_model {
     /// 由 `LLAMA_MOE_DECODE_WINDOW` 决定（`auto` = bank / MoE 层数）。
     int32_t moe_decode_window() const;
 
-    /// 每层的 decode 窗口宽度（**按 MoE 层序号**，不含预读暂存区）。
+    /// 每层的 decode 窗口宽度（**按 MoE 槽层序号**：moe_slot_layers() 的下标，
+    /// 不含预读暂存区）。它不是 GGUF 物理层号；物理层号由 moe_physical_layer()
+    /// 给出。对 MiniCPM5，序号 0 是前置 dense 层之后的第一个 routed 层；
+    /// 对 Inkling 2 Mini，每次 loop visit 各占一个序号。
     ///
     /// 为什么需要按层：实测各层的「窗口容量→miss」曲线差别很大 —— layer 0 要到
     /// c≈200 才饱和，而多数层 c≈96 就饱和。均匀分配会让冷层浪费 slot、热层不够。
     /// 离线规划器（`runs-m4max-private/plan_layer_windows.py`，与引擎实测吻合）
     /// 显示：同样总内存下按层分配能少 11~15% 的 miss。
     ///
-    /// 宽度由 `LLAMA_MOE_LAYER_WINDOWS` 指定，格式 `层:宽度` 逗号分隔，
+    /// 宽度由 `LLAMA_MOE_LAYER_WINDOWS` 指定，格式 `MoE层序号:宽度` 逗号分隔，
     /// 例：`0:128,1:80`（未列出的层用 `moe_decode_window()` 的值）。
-    /// 返回的 vector 下标是**MoE 层序号**（与 experts 的 layer 字段一致）。
+    /// 覆盖项与返回的 vector 下标使用同一套 MoE 槽层序号（与 moe_slot_layers()
+    /// 和 moe_physical_layer() 的参数一致），不是 GGUF 物理层号。
     std::vector<int32_t> moe_layer_windows() const;
 
     /// 所有层窗口宽度之和（用来算 base 张量的总 slots）。
@@ -705,7 +709,10 @@ struct llama_model {
     int32_t moe_prefetch_slots() const;
     /// experts 里的 MoE 层数（用于算 base 容量）。
     int32_t moe_experts_layer_count() const;
+    /// 把 MoE 槽层序号（moe_slot_layers() / moe_layer_windows() 的下标）映射到
+    /// 物理 llama_layer 层号。
     int moe_physical_layer(int il) const;
+    /// 实际挂载 routed expert slot 的层，按 MoE 槽层序号排列。
     const std::vector<llama_layer> & moe_slot_layers() const;
 
     const llama_moe_experts_entry * moe_experts_entry(const char * tensor_name) const;

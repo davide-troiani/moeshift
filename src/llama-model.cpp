@@ -2169,11 +2169,23 @@ int32_t llama_model::moe_experts_layer_count() const {
 }
 
 int llama_model::moe_physical_layer(int il) const {
-    return arch == LLM_ARCH_INKLING2_LOOP ? static_cast<const llama_model_inkling2_loop &>(*this).physical_layer(il) : il;
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        return static_cast<const llama_model_inkling2_loop &>(*this).physical_layer(il);
+    }
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        return static_cast<const llama_model_minicpm5_moe &>(*this).physical_layer(il);
+    }
+    return il;
 }
 
 const std::vector<llama_layer> & llama_model::moe_slot_layers() const {
-    return arch == LLM_ARCH_INKLING2_LOOP ? static_cast<const llama_model_inkling2_loop &>(*this).slot_layers : layers;
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        return static_cast<const llama_model_inkling2_loop &>(*this).slot_layers;
+    }
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        return static_cast<const llama_model_minicpm5_moe &>(*this).slot_layers;
+    }
+    return layers;
 }
 
 int32_t llama_model::moe_decode_window() const {
@@ -2225,9 +2237,9 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
     }
     const int32_t base = moe_decode_window();
     out.assign((size_t) n_moe, base);
-    // Overrides count routed layers. Tensor and slot lookups use physical layer indices.
-    const size_t dense = arch == LLM_ARCH_MINICPM5_MOE ? hparams.n_layer_dense_lead : 0;
-    out.insert(out.begin(), dense, 0);
+    // 下标与 moe_slot_layers() 相同：是 MoE 槽层序号，不是 GGUF 物理层号。
+    // 需要物理层号时用 moe_physical_layer()（MiniCPM5 有前置 dense 层，
+    // Inkling 的一次 loop visit 也可能映射到同一物理层）。
     if (base <= 0) {
         return out;                     // 未启用窗口
     }
@@ -2251,7 +2263,7 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
         p = end;
         if (il >= 0 && il < n_moe && w > 0) {
             const int32_t lo = (int32_t) std::max<int64_t>(1, hparams.n_expert_used);
-            out[dense + (size_t) il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
+            out[(size_t) il] = (int32_t) std::min<long>(std::max<long>(w, lo), 1024);
         }
     }
     return out;
@@ -2277,7 +2289,10 @@ int32_t llama_model::moe_prefetch_slots() const {
     }
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
     int32_t k = d ? atoi(d) : 8;
-    return std::max(0, std::min(k, 64));
+    // Keep the model-side tensor width in sync with lookahead_prefetch::init.
+    // That runtime accepts 0..16 and falls back to its default for invalid input.
+    if (k < 0 || k > 16) k = 8;
+    return k;
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {

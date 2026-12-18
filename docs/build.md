@@ -39,6 +39,8 @@ cmake --build build --target test-les-protected-cache test-les-active-ranges \
   test-metal-moe-phases test-indexer-keys test-kv-grow test-kv-state-compat \
   test-metal-hc-fusion test-metal-qwen4 test-ssd-rows test-recurrent-reset -j 8
 ctest --test-dir build -R '^(test-les-protected-cache|test-les-active-ranges|test-metal-moe-phases|test-indexer-keys|test-kv-grow|test-metal-hc-fusion|test-metal-qwen4|test-ssd-rows|test-kv-state-compat|test-recurrent-reset)$' --output-on-failure
+cmake --build build --target test-llama-archs test-moe-topology
+ctest --test-dir build -R '^(test-les-streaming|test-moe-topology)$' --output-on-failure
 PYTHONDONTWRITEBYTECODE=1 python3 tests/test-moeshift-router.py build/bin/moeshift
 .venv/bin/python tests/test-moeshift-onboarding.py
 .venv/bin/python tests/test-moeshift-inference.py build/bin
@@ -71,7 +73,11 @@ inference check creates temporary synthetic dense Llama, Qwen3 MoE and Mamba
 GGUFs, checks chat/completions with CPU and requested GPU offload, and removes
 the files when done. Pass a reference `llama-completion` executable as a second
 argument to compare deterministic output against upstream. Synthetic checks
-verify execution, not trained-model quality or performance.
+verify execution, not trained-model quality or performance. The Metal-only
+`test-les-streaming` CTest creates small synthetic routed models, compares
+regular and streamed GPU logits across repeated prefill/decode cycles, checks
+the MiniCPM5 and Inkling LES diagnostics, and rejects a combined window that
+exceeds its bank. It does not measure trained-model quality or throughput.
 
 `tests/test-kv-state-compat.hex` contains one baseline M-RoPE cell (position 5,
 spatial x=7/y=11, sequence 0) and F32 K/V rows. It was accepted and reproduced

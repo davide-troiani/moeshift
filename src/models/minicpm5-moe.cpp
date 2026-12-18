@@ -1,5 +1,13 @@
 #include "models.h"
 #include "llama-moe-tensor-loader.h"
+#include "llama-moe-slot.h"
+
+#include <algorithm>
+
+int llama_model_minicpm5_moe::physical_layer(int il) const {
+    // MoE slot indices count routed layers; skip the leading dense blocks.
+    return il + int(hparams.n_layer_dense_lead);
+}
 
 void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
     if (hparams.n_embd_head_k_full != hparams.n_embd_head_v_full) {
@@ -34,7 +42,18 @@ void llama_model_minicpm5_moe::load_arch_hparams(llama_model_loader & ml) {
 void llama_model_minicpm5_moe::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
     const bool streaming = moe_slot_bank_enabled();
-    llama_moe_tensor_loader routed(*this, ml);
+    if (streaming) {
+        const int32_t routed_layers = (int32_t) (hparams.n_layer - hparams.n_layer_dense_lead);
+        const int32_t manifest_layers = moe_experts_layer_count();
+        if (manifest_layers != routed_layers) {
+            throw std::runtime_error(format(
+                "MiniCPM5 MoE experts layer count %d does not match the %d routed model layers",
+                manifest_layers, routed_layers));
+        }
+        // Compact slot list: index 0 is the first routed layer, not dense layer 0.
+        slot_layers.resize(routed_layers);
+    }
+    llama_moe_tensor_loader routed(*this, ml, streaming ? &slot_layers : nullptr);
     const auto load_expert = [&](const LLM_TN_IMPL & name, const std::initializer_list<int64_t> & dims) {
         return streaming ? routed.create(name, dims, 0) : create_tensor(name, dims, 0);
     };
@@ -178,9 +197,49 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
         // MoE or dense FFN
         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
             auto & layer = model.layers[il];
-            ggml_tensor * up = moe_decode_phase && layer.ffn_up_exps_dec ? layer.ffn_up_exps_dec : layer.ffn_up_exps;
-            ggml_tensor * gate = moe_decode_phase && layer.ffn_gate_exps_dec ? layer.ffn_gate_exps_dec : layer.ffn_gate_exps;
-            ggml_tensor * down = moe_decode_phase && layer.ffn_down_exps_dec ? layer.ffn_down_exps_dec : layer.ffn_down_exps;
+            const int moe_il = il - int(hparams.n_layer_dense_lead);
+            const auto & moe_layers = model.moe_slot_layers();
+            const auto & experts = moe_layers.empty() ? layer : moe_layers[(size_t) moe_il];
+            ggml_tensor * up = moe_decode_phase && experts.ffn_up_exps_dec ? experts.ffn_up_exps_dec : experts.ffn_up_exps;
+            ggml_tensor * gate = moe_decode_phase && experts.ffn_gate_exps_dec ? experts.ffn_gate_exps_dec : experts.ffn_gate_exps;
+            ggml_tensor * down = moe_decode_phase && experts.ffn_down_exps_dec ? experts.ffn_down_exps_dec : experts.ffn_down_exps;
+
+            ggml_tensor * lookahead = nullptr;
+            // Predict the next routed layer from this layer's normalized FFN input.
+            // Keep the graph and router projection out of prefill and ordinary decode.
+            if (moe_slots && moe_decode_phase && n_tokens == 1 &&
+                moe_slots->lookahead_prefetch_enabled() &&
+                moe_il + 1 < (int) moe_layers.size()) {
+                const auto & next = model.layers[model.moe_physical_layer(moe_il + 1)];
+                auto * logits = build_lora_mm(next.ffn_gate_inp, cur);
+                ggml_tensor * scores = nullptr;
+                switch ((llama_expert_gating_func_type) hparams.expert_gating_func) {
+                    case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+                        scores = ggml_soft_max(ctx0, logits);
+                        break;
+                    case LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID:
+                        scores = ggml_sigmoid(ctx0, logits);
+                        break;
+                    case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT:
+                        scores = logits;
+                        break;
+                    default:
+                        GGML_ABORT("fatal error");
+                }
+                if (next.ffn_exp_probs_b) {
+                    scores = ggml_add(ctx0, scores, next.ffn_exp_probs_b);
+                }
+                const int depth = std::min<int>(moe_slots->lookahead_prefetch_depth(), (int) n_expert);
+                if (depth > 0) {
+                    lookahead = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, depth));
+                    cb(lookahead, "prefetch_topk", il);
+                    ggml_build_forward_expand(gf, lookahead);
+                }
+            }
+            if (moe_slots) {
+                // The current routed layer consumes this prediction; null clears it at the end.
+                moe_slots->set_lookahead_pred(lookahead);
+            }
             ggml_tensor * moe_out = build_moe_ffn(cur,
                     layer.ffn_gate_inp,
                     up,
@@ -192,7 +251,7 @@ llama_model_minicpm5_moe::graph::graph(const llama_model & model, const llm_grap
                     hparams.expert_weights_norm,
                     hparams.expert_weights_scale,
                     (llama_expert_gating_func_type) hparams.expert_gating_func,
-                    il);
+                    moe_layers.empty() ? il : moe_il);
             cb(moe_out, "ffn_moe_out", il);
 
             // shared expert

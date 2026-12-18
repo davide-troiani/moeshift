@@ -16,11 +16,20 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#ifdef GGML_USE_METAL
+#include "moe-test-fixture.h"
+#include <filesystem>
+#include <cmath>
+#include <unistd.h>
+#endif
 
 // normalized mean squared error = mse(a, b) / mse(a, 0)
 static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
@@ -63,7 +72,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--test-les]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -77,7 +86,7 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
     return ret;
 }
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const bool les_fixture = false) {
     gguf_context_ptr ret(gguf_init_empty());
     llama_model_saver ms(arch, ret.get());
     const uint32_t n_ctx = 128;
@@ -114,11 +123,18 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_head = 4;
         n_ff = 64;
         n_layer = 6;
+    } else if (arch == LLM_ARCH_MINICPM5_MOE) {
+        n_head = 4;
+        n_layer = 5; // exercise multiple leading dense blocks in LES fixtures
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE, 3.66f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM, true);
+    } else if (arch == LLM_ARCH_QWEN4EXP && les_fixture) {
+        n_head = 4;
     } else if (arch == LLM_ARCH_CHAMELEON) {
         n_vocab = 10240;
     }
 
-    const uint32_t n_embd_head = n_embd / n_head;
+    const uint32_t n_embd_head = (arch == LLM_ARCH_MINICPM5_MOE ? 2 : 1) * n_embd / n_head;
 
     ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,      llm_arch_name(arch));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                n_vocab);
@@ -126,7 +142,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
     ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
-    ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
+    ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, arch == LLM_ARCH_MINICPM5_MOE ? uint32_t(2) : uint32_t(1));
 
     if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         std::vector<uint32_t> n_ff_per_layer;
@@ -157,7 +173,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, arch == LLM_ARCH_MINICPM5_MOE ? 2u : n_head);
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
@@ -171,6 +187,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       uint32_t(64));
         ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH_MLA,   uint32_t(192));
         ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH_MLA, uint32_t(128));
+    }
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,       n_embd_head);
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,     n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,       n_embd_head);
     }
     ms.add_kv(LLM_KV_ATTENTION_CLAMP_KQV,              1.0f);
     ms.add_kv(LLM_KV_ATTENTION_LAYERNORM_EPS,          1e-5f);
@@ -201,6 +222,13 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, uint32_t(2));
     }
 
+    if (arch == LLM_ARCH_QWEN4EXP && les_fixture) {
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT,       uint32_t(2));
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_LOW_RANK,   uint32_t(32));
+        ms.add_kv(LLM_KV_ATTENTION_COMPRESS_RATIOS,   std::vector<uint32_t>({0, 4}));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT,        n_embd_head / 2);
+    }
+
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(1));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(64));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(8));
@@ -228,9 +256,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_XIELU_ALPHA_P,             1.0f);
     ms.add_kv(LLM_KV_XIELU_BETA,                1.0f);
     ms.add_kv(LLM_KV_XIELU_EPS,                 1.0e-7f);
-    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE ? 256 : 2*n_embd);
+    ms.add_kv(LLM_KV_SSM_INNER_SIZE,            arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || (arch == LLM_ARCH_QWEN4EXP && les_fixture) ? 256 : 2*n_embd);
     ms.add_kv(LLM_KV_SSM_CONV_KERNEL,           uint32_t(4));
-    ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
+    ms.add_kv(LLM_KV_SSM_STATE_SIZE,            arch == LLM_ARCH_QWEN4EXP && les_fixture ? uint32_t(64) : uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
@@ -370,6 +398,7 @@ static bool moe_mandatory(const llm_arch arch) {
         case LLM_ARCH_BAILINGMOE2:
         case LLM_ARCH_DOTS1:
         case LLM_ARCH_AFMOE:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_ERNIE4_5:
         case LLM_ARCH_ERNIE4_5_MOE:
         case LLM_ARCH_HUNYUAN_MOE:
@@ -655,6 +684,192 @@ static int test_backends(const llm_arch target_arch, const size_t seed, const gg
     return all_ok ? 0 : 1;
 }
 
+#ifdef GGML_USE_METAL
+static std::mutex les_log_mutex;
+static std::string les_log_text;
+
+static void les_log_capture(ggml_log_level, const char * text, void *) {
+    if (!text) return;
+    std::lock_guard<std::mutex> lock(les_log_mutex);
+    les_log_text += text;
+}
+
+class les_log_scope {
+public:
+    explicit les_log_scope(ggml_log_callback callback) {
+        llama_log_get(&old_callback, &old_user_data);
+        llama_log_set(callback, nullptr);
+    }
+    ~les_log_scope() { llama_log_set(old_callback, old_user_data); }
+    les_log_scope(const les_log_scope &) = delete;
+    les_log_scope & operator=(const les_log_scope &) = delete;
+private:
+    ggml_log_callback old_callback = nullptr;
+    void * old_user_data = nullptr;
+};
+
+static std::string les_log_snapshot() {
+    std::lock_guard<std::mutex> lock(les_log_mutex);
+    return les_log_text;
+}
+
+static void les_set_env(const char * name, const char * value) {
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+}
+
+static std::vector<float> les_run(const std::string & model_path, const std::string * experts_path, int bank) {
+    llama_model_params mp = llama_model_default_params();
+    mp.use_mmap = false;
+    mp.n_gpu_layers = 99;
+    mp.moe_slot_bank = bank;
+    if (experts_path) mp.moe_experts_path = experts_path->c_str();
+    llama_model_ptr model(llama_model_load_from_file(model_path.c_str(), mp));
+    if (!model) throw std::runtime_error("failed to load LES fixture model");
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = 128;
+    cp.n_batch = 128;
+    cp.n_ubatch = 64;
+    llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+    if (!ctx) throw std::runtime_error("failed to create LES fixture context");
+
+    std::vector<float> result;
+    for (const uint32_t n_prefill : { 7u, 36u, 7u }) {
+        llama_memory_clear(llama_get_memory(ctx.get()), true);
+        std::vector<llama_token> tokens = get_tokens(n_prefill + 4, 128, 27 + n_prefill);
+        for (uint32_t step = 0; step <= 4; ++step) {
+            llama_batch batch = llama_batch_get_one(
+                tokens.data() + (step ? n_prefill + step - 1 : 0), step ? 1 : n_prefill);
+            if (llama_decode(ctx.get(), batch) != 0) throw std::runtime_error("LES fixture decode failed");
+            const float * logits = llama_get_logits_ith(ctx.get(), -1);
+            result.insert(result.end(), logits, logits + llama_vocab_n_tokens(llama_model_get_vocab(model.get())));
+        }
+    }
+    return result;
+}
+
+static bool les_logits_match(const std::vector<float> & reference, const std::vector<float> & streamed, double & error) {
+    if (reference.size() != streamed.size()) return false;
+    for (size_t i = 0; i < reference.size(); ++i) {
+        if (!std::isfinite(reference[i]) || !std::isfinite(streamed[i])) return false;
+    }
+    error = nmse(reference, streamed);
+    return error < 1e-4;
+}
+
+static void les_run_arch(llm_arch arch, const std::filesystem::path & root, size_t seed) {
+    const int expert_count = arch == LLM_ARCH_INKLING2_LOOP ? 24 : 8;
+    const int expert_used = arch == LLM_ARCH_INKLING2_LOOP ? 4 : 2;
+    const int bank = arch == LLM_ARCH_INKLING2_LOOP ? 24 : 16;
+    gguf_context_ptr metadata = get_gguf_ctx(arch, true, true);
+    llama_model_saver saver(arch, metadata.get());
+    saver.add_kv(LLM_KV_EXPERT_COUNT, uint32_t(expert_count));
+    saver.add_kv(LLM_KV_EXPERT_USED_COUNT, uint32_t(expert_used));
+
+    auto fixture_model = get_model_and_ctx(metadata.get(), nullptr, seed, {});
+    for (const auto & layer : fixture_model.first->layers) {
+        if (layer.ffn_exp_probs_b) {
+            ggml_backend_tensor_memset(layer.ffn_exp_probs_b, 0, 0, ggml_nbytes(layer.ffn_exp_probs_b));
+        }
+    }
+    write_moe_fixture(*fixture_model.first, metadata.get(), root);
+
+    const std::string model_path = (root / "model.gguf").string();
+    const std::string manifest_path = (root / "manifest.json").string();
+    les_set_env("LLAMA_MOE_DECODE_WINDOW", arch == LLM_ARCH_INKLING2_LOOP ? "12" :
+            (arch == LLM_ARCH_QWEN35MOE ? "14" : "3"));
+    les_set_env("LLAMA_MOE_LAYER_WINDOWS", arch == LLM_ARCH_INKLING2_LOOP ? nullptr :
+            (arch == LLM_ARCH_MINICPM5_MOE ? "0:3,1:2,2:4" :
+             (arch == LLM_ARCH_QWEN35MOE ? "0:14,1:14" : "0:3,1:2")));
+    les_set_env("LLAMA_MOE_PROTECTED_SLOTS", arch == LLM_ARCH_INKLING2_LOOP ? "6" : nullptr);
+    les_set_env("LLAMA_LES_DECODE_BANK", "0");
+    les_set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1");
+    les_set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", arch == LLM_ARCH_INKLING2_LOOP ? "3" : "2");
+    les_set_env("LLAMA_MOE_PREFETCH_READ", "1");
+    les_set_env("LLAMA_MOE_QUIET", "0");
+
+    const std::vector<float> reference = les_run(model_path, nullptr, 0);
+    {
+        std::lock_guard<std::mutex> lock(les_log_mutex);
+        les_log_text.clear();
+    }
+    std::vector<float> streamed;
+    {
+        les_log_scope log_scope(les_log_capture);
+        streamed = les_run(model_path, &manifest_path, bank);
+    }
+    double error = 0.0;
+    if (!les_logits_match(reference, streamed, error)) {
+        char message[128];
+        snprintf(message, sizeof(message), "%s LES logits mismatch (NMSE %.3e)", llm_arch_name(arch), error);
+        throw std::runtime_error(message);
+    }
+    LOG_INF("LES %s: regular-vs-streamed NMSE %.3e\n", llm_arch_name(arch), error);
+
+    const std::string log = les_log_snapshot();
+    if (arch == LLM_ARCH_MINICPM5_MOE && log.find("lookahead-prefetch: armed=") == std::string::npos) {
+        throw std::runtime_error("MiniCPM5 LES run did not report armed lookahead predictions");
+    }
+    if (arch == LLM_ARCH_INKLING2_LOOP && log.find("loop-cache: 6 decode windows for 10 visits") == std::string::npos) {
+        throw std::runtime_error("Inkling LES run did not report six shared decode owners for ten visits");
+    }
+}
+
+static void les_test_invalid_width(const std::filesystem::path & root) {
+    const std::string model_path = (root / "model.gguf").string();
+    const std::string manifest_path = (root / "manifest.json").string();
+
+    les_set_env("LLAMA_MOE_DECODE_WINDOW", "3");
+    les_set_env("LLAMA_MOE_LAYER_WINDOWS", "0:15");
+    les_set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1");
+    les_set_env("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", "2");
+    les_set_env("LLAMA_MOE_PREFETCH_READ", "1");
+    les_set_env("LLAMA_MOE_QUIET", "0");
+    llama_model_params params = llama_model_default_params();
+    params.use_mmap = false;
+    params.n_gpu_layers = 99;
+    params.moe_slot_bank = 16;
+    params.moe_experts_path = manifest_path.c_str();
+    {
+        std::lock_guard<std::mutex> lock(les_log_mutex);
+        les_log_text.clear();
+    }
+    llama_model_ptr invalid;
+    {
+        les_log_scope log_scope(les_log_capture);
+        invalid.reset(llama_model_load_from_file(model_path.c_str(), params));
+    }
+    const std::string log = les_log_snapshot();
+    if (invalid || log.find("requires 17 slots") == std::string::npos || log.find("at most 16") == std::string::npos) {
+        throw std::runtime_error("invalid combined cache and prefetch width was not rejected with the expected capacity error");
+    }
+}
+
+static int test_les(size_t seed) {
+    char temp_template[] = "/tmp/moeshift-les-test-XXXXXX";
+    char * temp = mkdtemp(temp_template);
+    if (!temp) throw std::runtime_error("could not create LES test directory");
+    const std::filesystem::path root(temp);
+    try {
+        const llm_arch arches[] = { LLM_ARCH_MINICPM5_MOE, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP, LLM_ARCH_INKLING2_LOOP };
+        for (llm_arch arch : arches) {
+            const auto arch_root = root / llm_arch_name(arch);
+            std::filesystem::create_directories(arch_root);
+            les_run_arch(arch, arch_root, seed);
+        }
+        les_test_invalid_width(root / llm_arch_name(LLM_ARCH_MINICPM5_MOE));
+    } catch (...) {
+        std::error_code error;
+        std::filesystem::remove_all(root, error);
+        throw;
+    }
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    return 0;
+}
+#endif // GGML_USE_METAL
+
 int main(int argc, char ** argv) {
     // FIXME these tests are disabled in the CI for macOS-latest-cmake-arm64 because they are segfaulting
     common_init();
@@ -664,6 +879,7 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
     std::string out;
+    bool test_les_mode = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
@@ -691,6 +907,10 @@ int main(int argc, char ** argv) {
             log_level = GGML_LOG_LEVEL_INFO;
             continue;
         }
+        if (strcmp(argv[i], "--test-les") == 0) {
+            test_les_mode = true;
+            continue;
+        }
         if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) {
             if (i + 1 < argc) {
                 out = argv[++i];
@@ -703,6 +923,14 @@ int main(int argc, char ** argv) {
     printf("%s: using seed %zu\n", __func__, seed);
 
     try {
+#ifdef GGML_USE_METAL
+        if (test_les_mode) return test_les(seed);
+#else
+        if (test_les_mode) {
+            LOG_ERR("%s: --test-les requires a Metal build\n", __func__);
+            return 2;
+        }
+#endif
         if (!out.empty()) {
             return save_models(arch, seed, log_level, out);
         }

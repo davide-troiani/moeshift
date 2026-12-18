@@ -912,6 +912,8 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    void build_moe_lookahead(ggml_tensor * cur, const llama_layer * next, int il) const;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_qwen_moe_ffn(ggml_tensor * cur, const llama_layer & layer, int il);
 

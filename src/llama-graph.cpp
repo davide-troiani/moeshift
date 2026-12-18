@@ -1745,9 +1745,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
     const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
         gate_up_exps && !gate_up_exps_b;
+    const bool split_relu_sqr = arch == LLM_ARCH_NEMOCHONK && type_op == LLM_FFN_RELU_SQR &&
+        up_exps && !gate_exps && !gate_up_exps && !up_exps_b && !up_exps_s;
     if (llm_arch_supports_les(arch) && moe_decode_phase && (n_tokens == 1 || late_weights) &&
         moe_slots && !weight_before_ffn && down_exps && !down_exps_b &&
-        (split_swiglu || split_situ) && loras->empty()) {
+        (split_swiglu || split_situ || split_relu_sqr) && loras->empty()) {
         // Only this graph may emit signed readiness IDs; ordinary one-token prefill must not.
         static_assert(sizeof(ggml_map_custom1_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
         static_assert(sizeof(ggml_map_custom2_op_params) <= GGML_MOE_PIPELINE_PARAM*sizeof(int32_t));
@@ -1776,10 +1778,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 hidden = situ(gate, up);
             } else {
                 auto * up = matmul(up_exps, cur);
-                auto * gate = matmul(gate_exps, cur);
                 cb(up, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_up" : "ffn_moe_late_up", il);
-                cb(gate, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_gate" : "ffn_moe_late_gate", il);
-                hidden = ggml_swiglu_split(ctx0, gate, up);
+                if (split_relu_sqr) {
+                    hidden = ggml_sqr(ctx0, build_relu_clamp(ctx0, up, hparams.relu_clamp));
+                } else {
+                    auto * gate = matmul(gate_exps, cur);
+                    cb(gate, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_gate" : "ffn_moe_late_gate", il);
+                    hidden = ggml_swiglu_split(ctx0, gate, up);
+                }
             }
             auto * down = matmul(down_exps, hidden);
             cb(down, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_down" : "ffn_moe_late_down", il);
@@ -3403,6 +3409,25 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
 
     return relative_bucket;
+}
+
+void llm_graph_context::build_moe_lookahead(ggml_tensor * cur, const llama_layer * next, int il) const {
+    if (!moe_slots) {
+        return;
+    }
+    ggml_tensor * prediction = nullptr;
+    if (moe_decode_phase && moe_slots->lookahead_prefetch_enabled() && next && next->ffn_gate_inp) {
+        auto * scores = build_lora_mm(next->ffn_gate_inp, cur);
+        cb(scores, "prefetch_router_logits", il);
+        if (next->ffn_exp_probs_b) {
+            scores = ggml_add(ctx0, hparams.router_bias_on_logits ? scores : ggml_sigmoid(ctx0, scores), next->ffn_exp_probs_b);
+        }
+        const int depth = std::min<int64_t>(moe_slots->lookahead_prefetch_depth(), scores->ne[0]);
+        prediction = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, depth));
+        cb(prediction, "prefetch_topk", il);
+        ggml_build_forward_expand(gf, prediction);
+    }
+    moe_slots->set_lookahead_pred(prediction);
 }
 
 ggml_tensor * llm_graph_context::build_qwen_moe_ffn(ggml_tensor * cur, const llama_layer & L, const int il) {

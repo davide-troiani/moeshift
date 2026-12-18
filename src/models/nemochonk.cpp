@@ -219,6 +219,10 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
                     shortcut ? l.ffn_down_shexp : l.ffn_down, nullptr, nullptr,
                     nullptr, LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             if (shortcut) {
+                build_moe_lookahead(shortcut, il + 1 < n_layer ? &model.layers[il + 1] : nullptr, il);
+                if (moe_decode_phase) {
+                    les_parallel_ffn = shared;
+                }
                 auto * logits = build_lora_mm(l.ffn_gate_inp, shortcut);
                 auto * latent = build_lora_mm(l.ffn_latent_down, shortcut);
                 latent = build_moe_ffn(latent,
@@ -327,7 +331,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // the delta-net kernel expects a square state
     value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
-    auto * state = ggml_reshape_4d(ctx0, build_rs(inp, states, hparams.n_embd_s(), s), d, d, h, s);
+    const bool single = moe_slots && s == 1 && states->ne[1] == 1 && inp->mctx->get_head() == 0 &&
+            inp->mctx->get_size() == 1 && cparams.n_rs_seq == 0 && states->type == GGML_TYPE_F32;
+    const bool direct = single && moe_decode_phase && inp->mctx->get_rs_z() < 0;
+    const bool fresh  = single && !moe_decode_phase && inp->mctx->get_rs_z() == 0;
+    // A fresh sequence reads the same zero row but still updates each layer's own state.
+    auto * state = direct ? states : fresh && zero_state ? zero_state : build_rs(inp, states, hparams.n_embd_s(), s);
+    if (fresh) zero_state = state;
+    state = ggml_reshape_4d(ctx0, state, d, d, h, s);
     auto * out = build_recurrent_attn(inp, states,
             ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
             ggml_reshape_4d(ctx0, k,     d, h, t*r, s),

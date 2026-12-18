@@ -17,16 +17,17 @@
         "cache-type-k": "f16",
         "cache-type-v": "f16",
         "threads": 8,
-        "no-mmap": true,
+        "no-mmap": false,
         "alias": "nemochonk"
       },
       "env": {
         "LLAMA_MOE_QUIET": 1,
-        "LLAMA_GPU_KEEPALIVE": 0,
+        "LLAMA_GPU_KEEPALIVE": 1,
         "LLAMA_MOE_DECODE_WINDOW": 12,
-        "LLAMA_MOE_LOOKAHEAD_PREFETCH": 0,
-        "LLAMA_MOE_PROTECTED_SLOTS": 0,
-        "LLAMA_MOE_PREFILL_PIPELINE": 0
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH": 1,
+        "LLAMA_MOE_PROTECTED_SLOTS": 6,
+        "LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH": 3,
+        "LLAMA_MOE_PREFETCH_READ": 2
       }
     }
   }

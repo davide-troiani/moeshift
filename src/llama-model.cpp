@@ -1296,12 +1296,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const int n_layer_weights = inkling ? inkling->n_phys : n_layer;
 
     const bool use_mmap_buffer = true;
-    // Capture the request before Qwen4 disables whole-shard mmap and prefetch.
-    const bool map_qwen4_weights = arch == LLM_ARCH_QWEN4EXP && moe_slot_bank_enabled() &&
+    // Capture the request before the streaming loader disables whole-shard mmap and prefetch.
+    const bool map_streamed_weights = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) &&
+        moe_slot_bank_enabled() &&
         ml.use_mmap && !ml.files.empty() && !ml.no_alloc && !ml.check_tensors && !use_mlock;
 
-    const bool map_large_weights = map_qwen4_weights && hparams.n_embd == 2048 &&
-            hparams.n_expert == 256 && hparams.n_expert_used == 8;
+    const bool map_large_weights = map_streamed_weights && (arch == LLM_ARCH_NEMOCHONK ||
+            (hparams.n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8));
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
@@ -1629,7 +1630,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 buf_map.emplace(idx, buf);
             }
         } else {
-            if (map_qwen4_weights && is_default_buft && buffer_from_host_ptr_supported &&
+            if (map_streamed_weights && is_default_buft && buffer_from_host_ptr_supported &&
                 (dev == cpu_dev || strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "MTL") == 0)) {
                 for (auto * tensor = ggml_get_first_tensor(ctx); tensor; tensor = ggml_get_next_tensor(ctx, tensor)) {
                     if (tensor->view_src || tensor->data) {

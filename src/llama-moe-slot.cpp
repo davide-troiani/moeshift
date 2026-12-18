@@ -802,7 +802,7 @@ install_timing start_demand(
     );
 
 #if defined(__APPLE__)
-    if (model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048) {
+    if (lookahead.dispatch_reads) {
 
         if (state.decode_pack) queued.n_th = std::max(1, queued.n);
         if (!readers) readers = dispatch_group_create();
@@ -893,6 +893,7 @@ install_timing start_demand(
             // 才确定，此处还是 0。在那边统一赋值，否则所有层会共用窗口起点 [0, W)，
             // 层间互相覆盖（曾经的实际 bug）。
             userdata[il] = { nullptr, (int) il };
+            if (n_enabled == 0) first_moe_layer = (int) il;
             n_enabled++;
             last_moe_layer = (int) il;
             if (state.pack_ok) {
@@ -905,16 +906,7 @@ install_timing start_demand(
                 }
             }
         }
-        size_t stride0 = 0;
-        if (last_moe_layer >= 0) {
-            stride0 = layers[(size_t) last_moe_layer].pack_bytes;
-            for (const auto & layer : layers) {
-                if (layer.enabled && layer.pack_bytes > 0) {
-                    stride0 = layer.pack_bytes;
-                    break;
-                }
-            }
-        }
+        const size_t stride0 = n_enabled ? layers[first_moe_layer].pack_bytes : 0;
         // Experts loading preadv's the packed expert span straight into its slot, which requires both a
         // packed layout and CPU-addressable slot tensors. Do not guess either, and do not silently fall
         // back to an upload path: private Metal buffers (non-unified memory) expose tensor->data as a
@@ -939,7 +931,8 @@ install_timing start_demand(
             (int) n_expert, moe_ssd_io_threads(), stride0,
             park_window_enabled() ? "on" : "off");
 
-        lookahead.dispatch_reads = model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048;
+        lookahead.dispatch_reads = model.arch == LLM_ARCH_NEMOCHONK ||
+            (model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048);
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
             [this](int layer, int expert, int slot) {
                 if (slot < 0) {
@@ -1044,7 +1037,7 @@ install_timing start_demand(
             } else {
                 moe_log("decode-cache: %d 层绑定 decode 张量（每层 %d = cache %d + prefetch %d slot，pack %s）",
                         n_dec, (int) (decode_window + prefetch_slots), (int) decode_window,
-                        (int) prefetch_slots, layers[0].dec_pack_ok ? "ok" : "off");
+                        (int) prefetch_slots, n_dec && layers[first_moe_layer].dec_pack_ok ? "ok" : "off");
                 if (decode_aliases) {
                     moe_log("loop-cache: %d decode windows for %d visits", n_dec, n_dec + decode_aliases);
                 }
@@ -1467,12 +1460,12 @@ install_timing start_demand(
                     (int) lookahead.depth);
         }
 
-        const int32_t n_moe_layers = model.moe_experts_layer_count();
+        const int32_t n_moe_layers = n_enabled;
         const size_t total = (size_t) decode_window * (size_t) n_moe_layers;
         moe_log("decode-cache: on cache=%d + prefetch=%d slots/layer × %d 层 = %zu slots "
                 "(%.0f MiB，与 %d-slot 的 prefill 共享 bank 同处一块 base)",
                 (int) decode_window, (int) prefetch_slots, (int) n_moe_layers, total,
-                (double) total * (double) layers[0].pack_bytes / 1024.0 / 1024.0,
+                (double) total * (n_enabled ? layers[first_moe_layer].pack_bytes : 0) / 1024.0 / 1024.0,
                 (int) n_slots);
     }
 
@@ -2548,6 +2541,7 @@ install_timing start_demand(
     /// 预读 worker 的子线程调用并读它 → 无同步的并发读写。relaxed 够用：
     /// 只需不撕裂，不依赖可见顺序。
     std::atomic<bool> want_nocache{false};
+    int first_moe_layer = -1;
     int last_moe_layer = -1;
     uint64_t n_prefill_ubatch = 0;
     uint64_t n_decode_step = 0;
@@ -2821,10 +2815,10 @@ llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     }
     // The first allocation includes both phases. Drop the unused decode
     // windows before the scheduler reserves the prompt graph.
-    if (model.arch == LLM_ARCH_QWEN4EXP && !model.hparams.no_alloc && model.hparams.n_embd == 2048 &&
-        pimpl->n_expert == 256 && pimpl->decode_window > 0 && pimpl->shared_bank &&
-        std::getenv("LLAMA_LES_DECODE_BANK")) {
-        pimpl->prepare_packs();
+    const bool qwen4_35b = model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_embd == 2048 && pimpl->n_expert == 256;
+    if ((qwen4_35b || model.arch == LLM_ARCH_NEMOCHONK) && !model.hparams.no_alloc &&
+        pimpl->decode_window > 0 && pimpl->shared_bank && std::getenv("LLAMA_LES_DECODE_BANK")) {
+        if (qwen4_35b) pimpl->prepare_packs();
         pimpl->adaptive_decode = true;
         set_adaptive_phase(false);
     }
@@ -2881,7 +2875,7 @@ bool llama_moe_slot_runtime::adaptive_phase_change(bool decode) const {
 void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
     if (!adaptive_phase_change(decode)) return;
     if (!llm_arch_supports_les(pimpl->model.arch) || pimpl->decode_window <= 0)
-        throw std::runtime_error("adaptive LES requires a supported Qwen MoE with decode windows");
+        throw std::runtime_error("adaptive LES requires a supported MoE with decode windows");
     pimpl->join_demand();
     pimpl->lookahead.drain();
     pimpl->stop_prefill_read();
@@ -3421,7 +3415,8 @@ void llama_moe_slot_runtime::process(
     const int n_miss = (int) pending.size();
     const int n_hit = n_unique - n_miss;
 
-    if (layer == 0) {
+    const bool first = layer == pimpl->first_moe_layer;
+    if (first) {
         if (pimpl->cur.n_layers > 0) {
             pimpl->flush_ubatch(pimpl->cur.n_tokens <= pimpl->window_max_rows ? "decode" : "prefill",
                 pimpl->cur.n_tokens <= 1 ? pimpl->n_decode_step : pimpl->n_prefill_ubatch);
@@ -3449,9 +3444,9 @@ void llama_moe_slot_runtime::process(
     }
 
     const uint64_t ubatch_idx = n_tokens <= 1 ? pimpl->n_decode_step : pimpl->n_prefill_ubatch;
-    const bool sample_layer = (layer == 0 || layer == 1 ||
+    const bool sample_layer = (first || layer == pimpl->first_moe_layer + 1 ||
         layer == pimpl->last_moe_layer / 2 || layer == pimpl->last_moe_layer);
-    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || layer == 0)) {
+    if (ubatch_idx <= 2 && sample_layer && (n_miss > 0 || first)) {
         moe_log("layer l=%d tok=%d used=%d unique=%d miss=%d hit=%d pack=%d nth=%d "
                 "pread_wall=%.1fms pread_sum=%.1fms pread_max=%.1fms bytes=%.1fMiB par=%.2f",
             layer, n_tokens, n_used, n_unique, n_miss, n_hit,
@@ -3493,9 +3488,9 @@ void llama_moe_slot_runtime::process(
         }
     }
 
-    if (window_mode && layer == 0 && state.protected_cache.enabled() && state.protected_cache.steps % 32 == 0)
-        moe_log("protected-cache layer0 step=%llu hits=%llu admissions=%llu recent=%d protected=%d",
-            (unsigned long long) state.protected_cache.steps,
+    if (window_mode && first && state.protected_cache.enabled() && state.protected_cache.steps % 32 == 0)
+        moe_log("protected-cache layer%d step=%llu hits=%llu admissions=%llu recent=%d protected=%d",
+            layer, (unsigned long long) state.protected_cache.steps,
             (unsigned long long) state.protected_cache.protected_hits,
             (unsigned long long) state.protected_cache.admissions,
             state.protected_cache.count(1), state.protected_cache.count(2));

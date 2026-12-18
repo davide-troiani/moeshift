@@ -164,6 +164,16 @@ from replacement while it is needed.
 Metal separates selected experts into resident and missing work during
 single-token decode and supported Qwen4 verification batches.
 
+NemoChonk uses the shared two-phase path for its ten selected experts.
+Metal can run the shared FFN and resident experts while SSD reads finish.
+Each phase uses the same clamped squared ReLU as prefill. Lookahead only
+runs when the next layer has a router and respects its selection bias.
+NemoChonk shares the macOS dispatch queues for demand and lookahead reads.
+It releases decode windows before reserving the prompt graph and restores
+them after releasing large prompt buffers. A fresh single-sequence prefill
+can share one zero row across recurrent layers. Decode can read a single
+state row directly when it needs no reset or copy.
+
 On Qwen4-35B-A3B, Metal publishes the selected expert IDs in shared memory.
 Each layer retains a dedicated slot tensor for the lifetime of the graph.
 Split decode uses separate regions of the router buffer for published IDs,
@@ -255,9 +265,9 @@ output and the updated state.
 Prefill processes prompt microbatches using a shared expert bank. Decode uses
 smaller expert windows to limit the memory required for token generation.
 
-Qwen4 uses 256 prefill slots, Flash Next uses 512 and Inkling uses 128.
+Qwen4 uses 256 prefill slots, Flash Next and NemoChonk use 512 and Inkling uses 128.
 Decode retains zero shared slots. Each layer or loop visit budgets 15 base
-slots plus 6 extra slots for Qwen4 and Inkling, or 24 extra slots for Flash Next.
+slots plus 6 extra slots for Qwen4, Inkling and NemoChonk, or 24 for Flash Next.
 Packed Qwen4 uses 11 recent and 10 protected slots with the default settings.
 
 Inkling combines the 21-slot budgets of repeated visits into one 63-slot

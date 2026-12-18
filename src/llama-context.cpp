@@ -606,9 +606,10 @@ void llama_context::sched_reserve() {
 
     // A generation worker returns one row per sequence. Grow on an
     // explicit request for more outputs instead of preallocating all logits.
-    const uint32_t pp_outputs = (moe_slots || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && model.arch == LLM_ARCH_QWEN4EXP &&
-            model.hparams.n_embd == 2048 && model.hparams.n_expert == 256 && !cparams.embeddings ?
-        n_seqs : n_tokens;
+    const bool compact_logits = (moe_slots && model.arch == LLM_ARCH_NEMOCHONK) ||
+        ((moe_slots || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && model.arch == LLM_ARCH_QWEN4EXP &&
+            model.hparams.n_embd == 2048 && model.hparams.n_expert == 256);
+    const uint32_t pp_outputs = compact_logits && !cparams.embeddings ? n_seqs : n_tokens;
     // reserve worst-case graph
     int n_splits_pp = -1;
     int n_nodes_pp  = -1;
@@ -1434,6 +1435,7 @@ struct fw_probe_guard {
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     const char * moe_quiet = std::getenv("LLAMA_MOE_QUIET");
     const bool quiet = !moe_quiet || std::strcmp(moe_quiet, "1") == 0;
+    bool defer_decode = false;
     if (moe_slots) {
         moe_slots->ensure_unparked();
         moe_slots->set_verification(ubatch.n_tokens == n_outputs && cparams.n_rs_seq == 2);
@@ -1442,7 +1444,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
             ggml_backend_sched_reset(sched.get());
             gf_res_prev->reset();
-            if (!decode || model.arch != LLM_ARCH_QWEN4EXP) moe_slots->set_adaptive_phase(decode);
+            defer_decode = decode && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK);
+            if (!defer_decode) {
+                moe_slots->set_adaptive_phase(decode);
+            }
         }
         if (!quiet && !decode && std::getenv("LLAMA_LES_DECODE_BANK"))
             fprintf(stderr, "moeshift: adaptive-batch: tokens=%u cap=%u\n", ubatch.n_tokens, cparams.n_ubatch);
@@ -1459,8 +1464,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (!quiet) fprintf(stderr, "moeshift: phase-scratch: released %zu bytes before decode\n", reserved);
         }
     }
-    if (model.arch == LLM_ARCH_QWEN4EXP && moe_slots &&
-        ubatch.n_tokens <= uint32_t(moe_slots->window_max_rows()) && moe_slots->adaptive_phase_change(true)) {
+    // Activate decode windows after releasing large prompt buffers.
+    if (defer_decode) {
         moe_slots->set_adaptive_phase(true);
     }
     // 前向探针：见上面 fw_probe_guard 的说明。默认关闭，零开销。

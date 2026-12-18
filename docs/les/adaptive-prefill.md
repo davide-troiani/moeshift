@@ -23,13 +23,15 @@ The presets use window 12 and prefetch depth 3. See
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
-limit. With SSD streaming, Inkling and Qwen4-35B-A3B skip checkpoint splits
+limit. With SSD streaming, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
 when the request sets `cache_prompt` to `false`. This avoids rereading experts
 for short batches at the user boundary and the end of the prompt. Different
 batch boundaries can change numerical rounding and the generated text, even
 at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
-for Qwen4, 512 for Flash Next, and 128 for Inkling 2 Mini.
+for Qwen4, 512 for Flash Next and NemoChonk, and 128 for Inkling 2 Mini.
+A full NemoChonk Nano MXFP4_MOE expert layer occupies 1,632 MiB, above the
+1,200 MiB staging limit. Prefill reads the selected experts into the bank.
 
 Inkling groups adjacent experts from the packed file into a single vectored
 read, writing each one straight into its slot. With the prefill pipeline

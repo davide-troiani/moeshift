@@ -52,7 +52,11 @@ Keep both shards together and set `model` to the first one. Set `moe-experts`
 to the directory extracted from those shards using the manual steps below.
 NemoChonk needs no n-gram file. The 28 routed layers select 10 of 512
 experts per token. Keep the prefill bank at 512 so any selection fits.
-The example uses a 4,096-token context and 128-token prefill batches.
+The example uses a 4,096-token context, F16 KV cache and 128-token prefill
+batches. It enables [selective weight mapping](#selective-weight-mapping),
+GPU keepalive and [six protected slots](../docs/les/protected-decode-cache.md)
+per routed layer. During decode, lookahead predicts three candidates and
+reads up to two experts when the next layer has a router.
 
 ## Manual setup
 
@@ -228,8 +232,8 @@ An invalid user configuration can be reconfigured interactively. MoEShift report
 With `"no-mmap": false` the worker maps the token embedding, output weights and
 compatible Metal vision projector read-only from the GGUF files.
 On Qwen4-35B-A3B, Metal can release the mapped projector until the first
-image arrives. For streamed Qwen4-35B-A3B the mapping also includes other eligible CPU and Metal
-weights of at least 256 KiB. The worker avoids copying those tensors into
-private memory. macOS can reclaim clean file-backed pages and read them
+image arrives. For streamed Qwen4-35B-A3B and NemoChonk the mapping also
+includes other eligible CPU and Metal weights of at least 256 KiB. The
+worker avoids copying those tensors into private memory. macOS can reclaim clean file-backed pages and read them
 again as needed. The expert slots and KV cache still use runtime buffers.
 Set `"no-mmap": true` to disable selective mapping.

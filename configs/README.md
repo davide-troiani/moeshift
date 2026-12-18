@@ -36,7 +36,7 @@ expert banks, growing KV buffers or the GPU keepalive.
 
 Both kinds of model configurations can coexist under `models`. Existing SSD model configurations need
 no migration. Architecture comes from the GGUF, not the alias: `moe-experts`
-requires `qwen4exp`, `qwen35moe` or `inkling2_loop` and a matching manifest. Invalid experts cause
+requires `qwen4exp`, `qwen35moe`, `inkling2_loop` or `nemochonk` and a matching manifest. Invalid experts cause
 an error; the server never silently switches to ordinary loading.
 Qwen models may also use ordinary loading by omitting the expert settings.
 A full Qwen model may require substantially more memory than its SSD model configuration.
@@ -44,6 +44,15 @@ A full Qwen model may require substantially more memory than its SSD model confi
 See [architectures and verification status](../docs/supported-architectures.md).
 The wizard prepares experts for the three presets. Use the manual setup steps
 below to configure a model outside the wizard.
+
+## Mistral 5 Nano Preview
+
+Use [nemochonk.json](nemochonk.json) for the two-shard MXFP4_MOE model.
+Keep both shards together and set `model` to the first one. Set `moe-experts`
+to the directory extracted from those shards using the manual steps below.
+NemoChonk needs no n-gram file. The 28 routed layers select 10 of 512
+experts per token. Keep the prefill bank at 512 so any selection fits.
+The example uses a 4,096-token context and 128-token prefill batches.
 
 ## Manual setup
 

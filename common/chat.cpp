@@ -916,15 +916,16 @@ std::string common_chat_template_generation_prompt(
     return common_chat_template_generation_prompt_impl(tmpl, inputs, std::nullopt, std::nullopt, std::nullopt);
 }
 
-static common_chat_params common_chat_params_init_ministral_3(const common_chat_template &    tmpl,
-                                                              const autoparser::generation_params & inputs) {
+static common_chat_params common_chat_params_init_ministral_3(const common_chat_template & tmpl,
+                                                              const autoparser::generation_params & inputs,
+                                                              bool text_only = false) {
     common_chat_params data;
 
     // Build up messages to follow the format: https://huggingface.co/mistralai/Ministral-3-14B-Reasoning-2512/blob/main/chat_template.jinja
     auto adjusted_messages = json::array();
     for (const auto & msg : inputs.messages) {
         auto role = msg.value("role", "");
-        if (role != "system" && role != "assistant") {
+        if (text_only || (role != "system" && role != "assistant")) {
             // Only adjust system and assistant messages. Interestingly, the system message may contain thinking.
             adjusted_messages.push_back(msg);
             continue;
@@ -2350,6 +2351,12 @@ std::optional<common_chat_params> common_chat_try_specialized_template(
         const common_chat_template &          tmpl,
         const std::string &                   src,
         autoparser::generation_params & params) {
+    // NemoChonk's text template takes strings but emits the same [THINK] tokens as Ministral.
+    if (src.find("[MODEL_SETTINGS]") != std::string::npos && src.find("[INST]") != std::string::npos &&
+        src.find("[TOOL_CALLS]") == std::string::npos && src.find("reasoning_effort") != std::string::npos) {
+        return common_chat_params_init_ministral_3(tmpl, params, /* text_only */ true);
+    }
+
     // Ministral/Mistral Large 3 - uses special reasoning structure fixes, can't use autoparser
     // Note: Mistral Small 3.2 uses [CALL_ID] which Ministral doesn't have, so we can distinguish them
     if (src.find("[SYSTEM_PROMPT]") != std::string::npos && src.find("[TOOL_CALLS]") != std::string::npos &&

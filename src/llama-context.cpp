@@ -199,7 +199,8 @@ llama_context::llama_context(
     cparams.flash_attn = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cparams.auto_fa    = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO;
 
-    cparams.fused_gdn_ar = true;
+    // NemoChonk performs three updates even for one token, so only the chunked probe applies.
+    cparams.fused_gdn_ar = model.arch != LLM_ARCH_NEMOCHONK;
     cparams.fused_gdn_ch = true;
     cparams.auto_fgdn    = true;
 
@@ -2530,7 +2531,7 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    if (model.arch == LLM_ARCH_INKLING2_LOOP) {
+    if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_NEMOCHONK) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {

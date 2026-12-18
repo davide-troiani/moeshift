@@ -879,7 +879,8 @@ install_timing start_demand(
                 continue;
             }
             if (!layer.ffn_down_exps ||
-                (!layer.ffn_gate_up_exps && (!layer.ffn_gate_exps || !layer.ffn_up_exps))) {
+                (!layer.ffn_gate_up_exps && (!layer.ffn_up_exps ||
+                    (!layer.ffn_gate_exps && model.arch != LLM_ARCH_NEMOCHONK)))) {
                 throw std::runtime_error(format("incomplete MoE slot bindings for layer %zu", il));
             }
 

@@ -245,6 +245,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_arcee(params);
         case LLM_ARCH_AFMOE:
             return new llama_model_afmoe(params);
+        case LLM_ARCH_MINICPM5_MOE:
+            return new llama_model_minicpm5_moe(params);
         case LLM_ARCH_ERNIE4_5:
             return new llama_model_ernie4_5(params);
         case LLM_ARCH_ERNIE4_5_MOE:
@@ -1229,7 +1231,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llm_arch_supports_les(arch)) {
-            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe or inkling2_loop");
+            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop or minicpm5_moe");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -2167,11 +2169,23 @@ int32_t llama_model::moe_experts_layer_count() const {
 }
 
 int llama_model::moe_physical_layer(int il) const {
-    return arch == LLM_ARCH_INKLING2_LOOP ? static_cast<const llama_model_inkling2_loop &>(*this).physical_layer(il) : il;
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        return static_cast<const llama_model_inkling2_loop &>(*this).physical_layer(il);
+    }
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        return static_cast<const llama_model_minicpm5_moe &>(*this).physical_layer(il);
+    }
+    return il;
 }
 
 const std::vector<llama_layer> & llama_model::moe_slot_layers() const {
-    return arch == LLM_ARCH_INKLING2_LOOP ? static_cast<const llama_model_inkling2_loop &>(*this).slot_layers : layers;
+    if (arch == LLM_ARCH_INKLING2_LOOP) {
+        return static_cast<const llama_model_inkling2_loop &>(*this).slot_layers;
+    }
+    if (arch == LLM_ARCH_MINICPM5_MOE) {
+        return static_cast<const llama_model_minicpm5_moe &>(*this).slot_layers;
+    }
+    return layers;
 }
 
 int32_t llama_model::moe_decode_window() const {
@@ -2223,6 +2237,9 @@ std::vector<int32_t> llama_model::moe_layer_windows() const {
     }
     const int32_t base = moe_decode_window();
     out.assign((size_t) n_moe, base);
+    // 下标与 moe_slot_layers() 相同：是 MoE 槽层序号，不是 GGUF 物理层号。
+    // 需要物理层号时用 moe_physical_layer()（MiniCPM5 有前置 dense 层，
+    // Inkling 的一次 loop visit 也可能映射到同一物理层）。
     if (base <= 0) {
         return out;                     // 未启用窗口
     }
@@ -2272,7 +2289,10 @@ int32_t llama_model::moe_prefetch_slots() const {
     }
     const char * d = std::getenv("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH");
     int32_t k = d ? atoi(d) : 8;
-    return std::max(0, std::min(k, 64));
+    // Keep the model-side tensor width in sync with lookahead_prefetch::init.
+    // That runtime accepts 0..16 and falls back to its default for invalid input.
+    if (k < 0 || k > 16) k = 8;
+    return k;
 }
 
 const llama_moe_experts_entry * llama_model::moe_experts_entry(const char * tensor_name) const {
@@ -2865,6 +2885,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_COGVLM:
         case LLM_ARCH_PANGU_EMBED:
         case LLM_ARCH_AFMOE:
+        case LLM_ARCH_MINICPM5_MOE:
         case LLM_ARCH_QWEN3NEXT:
         case LLM_ARCH_MIMO2:
         case LLM_ARCH_STEP35:

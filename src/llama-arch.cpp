@@ -107,6 +107,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_DOTS1,            "dots1"            },
     { LLM_ARCH_ARCEE,            "arcee"            },
     { LLM_ARCH_AFMOE,            "afmoe"            },
+    { LLM_ARCH_MINICPM5_MOE,     "minicpm5_moe"     },
     { LLM_ARCH_ERNIE4_5,         "ernie4_5"         },
     { LLM_ARCH_ERNIE4_5_MOE,     "ernie4_5-moe"     },
     { LLM_ARCH_HUNYUAN_MOE,      "hunyuan-moe"      },
@@ -1092,5 +1093,5 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
 }
 
 bool llm_arch_supports_les(const llm_arch & arch) {
-    return arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2_LOOP;
+    return arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_MINICPM5_MOE;
 }

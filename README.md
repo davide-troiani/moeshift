@@ -45,7 +45,7 @@ in the demo, with no prompt cache or speculative decoding.
 
 | Input tokens | Time to first token (TTFT) | Generation | Processing | Peak worker RAM |
 |---:|---:|---:|---:|---:|
-| 521–523 | **1.33 s** | **36.03 tok/s** | **737 tok/s** | **3.43 GB** |
+| 521–523 | **1.38 s** | **46.08 tok/s** | **1.435 tok/s** | **3.43 GB** |
 
 Speeds and latencies are medians of three requests.
 

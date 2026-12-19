@@ -4,11 +4,36 @@
 
 MoEShift is an SSD-streaming inference engine for Apple Silicon. It loads model experts on demand, leaving more memory available for your applications.
 
-Run Qwen4-35B-A3B GSQ-RCO IQ3_XXS at **36 tok/s** with just **3.43GB peak RAM** on M5 Pro. In our tests, MoEShift was the fastest inference engine that used the least amount of RAM, compared to Splash.
+Run Qwen4-35B-A3B GSQ-RCO IQ3_XXS at **36 tok/s** with just **3.43 GB peak RAM** on M5 Pro.
 
 ![Qwen4-35B-A3B GSQ-RCO IQ3_XXS writing a story about a self-aware coffee machine in OpenCode](assets/moeshift-opencode-demo.gif)
 
 *Qwen4-35B-A3B GSQ-RCO IQ3_XXS in OpenCode*
+
+## MoEShift vs. other inference engines
+
+**MoEShift achieved the fastest prefill and decode in both tests while using under 2.9 GB of RAM.** With comparable memory use, it decoded around 3× faster than [BigMoeOnEdge](https://github.com/Helldez/BigMoeOnEdge). It also decoded 29–33% faster than [Splash](https://github.com/incoai/splash) while using around a quarter of its RAM.
+
+All tests ran on the same **24 GB Apple M4 Pro** with identical Qwen4-35B-A3B GSQ-RCO IQ3_XXS GGUF files. Each percentage shows the difference relative to MoEShift for the same prompt.
+
+| Prompt | Engine | Prefill (tok/s) | Decode (tok/s) | Peak RAM |
+|---|---|---:|---:|---:|
+| 83 tokens | **MoEShift** | **64.68** | **40.10** | **2.79 GB** |
+| 83 tokens | BigMoeOnEdge | 20.88 (−68%) | 13.31 (−67%) | 2.74 GB (−2%) |
+| 83 tokens | BigMoeOnEdge (~8 GB) | 40.02 (−38%) | 27.49 (−31%) | 7.98 GB (+186%) |
+| 83 tokens | Splash | 64.20 (−0.7%) | 31.12 (−22%) | 11.17 GB (+301%) |
+| 6,071 tokens | **MoEShift** | **739.42** | **37.94** | **2.89 GB** |
+| 6,071 tokens | BigMoeOnEdge | 268.43 (−64%) | 13.41 (−65%) | 2.88 GB (−0.1%) |
+| 6,071 tokens | BigMoeOnEdge (~8 GB) | 317.64 (−57%) | 26.47 (−30%) | 8.34 GB (+189%) |
+| 6,071 tokens | Splash | 738.79 (−0.1%) | 28.55 (−25%) | 11.17 GB (+287%) |
+
+Test conditions:
+
+- MoEShift 0.1.0-alpha.12, BigMoeOnEdge v0.57.1 and Splash 1.8.2.
+- [Short prompt](benchmarks/short.json) and full [long prompt](benchmarks/long.json). One inference per configuration and prompt, run sequentially, with 512 generated tokens, temperature 0, thinking disabled and no prompt cache hits.
+- MoEShift used its existing configuration with speculative decoding disabled. BigMoeOnEdge used `--auto --cache-ceil-mb 400` or `--cache-ceil-mb 6050` with context sizes of 2,048 and 8,192 for the short and long prompts respectively, and `--ubatch 2048` for the long prompt.
+- Splash used `--max-memory 11G --max-context 8192` with its DFlash2 draft. It could not start the model with Metal memory budgets of 3, 8 or 10 GiB.
+- Speeds come from each engine's request timings. Peak RAM is the inference process's lifetime `phys_footprint_peak` reported by macOS `footprint -p`, in decimal GB.
 
 ## Tests and benchmarks
 
@@ -24,24 +49,8 @@ in the demo, with no prompt cache or speculative decoding.
 
 Speeds and latencies are medians of three requests.
 
-### From launch to the first complete reply
-
-MoEShift streamed Qwen4's experts from SSD, keeping the inference worker's
-peak memory at **3.41 GB** through the first reply.
-Both Macs had an **M5 Pro with a 20-core GPU** and the model files on disk.
-Each fresh server received **522 input tokens** and generated **256 tokens**.
-
-| Engine |  Mac RAM | Qwen4 configuration | Peak memory | Launch to full reply |
-|---|---:|---|---:|---:|
-| **MoEShift** | 24 GB | GSQ-RCO IQ3_XXS | **3.41 GB**  | **13.31 s** |
-| [Splash][splash] | 64 GB | MLX 4-bit + DFlash2 | 22.07 GB tracked allocations | 13.73 s |
-
-MoEShift's median covers three launches (13.27–13.91 s). The 
-Splash run loaded all the weights in RAM and took 11.42 s
-to signal readiness and 2.31 s to answer.
-[Qwen4 benchmark setup](configs/README.md#qwen4-gsq-rco-iq3_xxs)
-
-[splash]: https://huggingface.co/datasets/pratikgx/qwen4-35b-a3b-round2-m5-pro-mac-mini-bench/blob/main/results/fast_splash.json
+More tests are available as GitHub issues (pay attention to the runtime version; more recent 
+releases offer better performance overall).
 
 ## Quick start
 

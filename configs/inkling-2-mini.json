@@ -8,7 +8,7 @@
         "moe-experts": "experts",
         "alias": "inkling-2-mini",
         "ctx-size": 65536,
-        "ctx-checkpoints": 1,
+        "ctx-checkpoints": 8,
         "prefill-max-tokens": 3072,
         "moe-prefill-bank": 128,
         "moe-decode-bank": 0,

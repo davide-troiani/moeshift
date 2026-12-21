@@ -187,7 +187,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.mmproj` | Optional path to the matching GGUF vision projector for image input in chat |
 | `args.spec-type` | Defaults to `none`. Only an explicit `draft-mtp` enables [MTP verification](../docs/les/qwen4-verification.md) on Qwen4 with an appended prediction block. This requires extra worker memory. |
 | `args.alias` | Model ID; must equal its key under `models` |
-| `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
+| `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `8` checkpoints |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
 | `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
@@ -201,6 +201,17 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
+
+Keeping several context checkpoints lets the server resume after a client
+shortens the prompt (context compaction or a dropped turn): it restores from
+the newest checkpoint that ends before the new prompt and processes only the
+tail. The seven extra checkpoints cost about 0.5 GB on
+Qwen4, where one checkpoint holds the recurrent state of the 30 linear-attention
+layers (63 MiB). With `1` checkpoint, shortening a 64,609-token prompt to
+62,161 left the only checkpoint (64,191) past the end of the new prompt, and
+the worker re-processed all 62,159 tokens in 113 s on an M4 Pro 24 GB.
+Existing configurations are not updated automatically; set `"ctx-checkpoints": 8`
+in the Qwen4 model configuration to enable it.
 
 Use the argument names as CLI overrides (`--ctx-size`, `--threads`, etc.).
 `--no-mmap true/false` overrides its JSON boolean. Cache overrides are

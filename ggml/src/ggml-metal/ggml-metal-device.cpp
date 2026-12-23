@@ -777,8 +777,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             {
                 if (ne00 < 32) {
                     nsg = 1;
-                    nr0 = 32;
-                    nr1 = 1;
+                    // NemoChonk's hyper-connections have just one or three output rows.
+                    const bool hc = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_HC &&
+                            ne11 % 32 == 0 && (ne00 == 1 || ne00 == 3) && (ne01 == 1 || ne01 == 3);
+                    nr0 = hc ? 1 : 32;
+                    nr1 = hc ? 32 : 1;
                     suffix = "_short";
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);
@@ -824,7 +827,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
                 if (qwen4 && ne11 == 1 && ne01 % 4 == 0 && tsrc1 == GGML_TYPE_F32 &&
-                        (ne00 == 256 || ne00 == 512 || ne00 == 2048 || ne00 == 8192)) {
+                        (ne00 == 256 || ne00 == 512 || ne00 == 768 || ne00 == 1536 ||
+                         ne00 == 2048 || ne00 == 3072 || ne00 == 4096 || ne00 == 8192)) {
                     nr0 = 4;
                     smem = 16*sizeof(float);
                     suffix = "_qwen4";
@@ -1078,6 +1082,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_MXFP4;
                 nr0 = N_R0_MXFP4;
                 smem = 32*sizeof(float);
+                if (op->op_params[GGML_MOE_PHASE_PARAM] && op->src[2]->ne[1] == 1 &&
+                        op->src[2]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_MOE_PIPELINE &&
+                        ((ne00 == 768 && ne01 == 4096) || (ne00 == 4096 && ne01 == 768))) {
+                    nr0 = 4;
+                    suffix = "_nemo";
+                }
             } break;
         case GGML_TYPE_NVFP4:
             {

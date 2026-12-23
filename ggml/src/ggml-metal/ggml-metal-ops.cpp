@@ -355,6 +355,29 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_CUSTOM:
             {
                 const int kind = node->op_params[GGML_MOE_PIPELINE_PARAM];
+                if (kind == GGML_NEMO_INDEX4 || kind == GGML_NEMO_RELU_SQR || kind == GGML_NEMO_WRITE || kind == GGML_NEMO_CONV) {
+                    const char * name = kind == GGML_NEMO_INDEX4 ? "kernel_nemo_index4" :
+                                        kind == GGML_NEMO_CONV ? "kernel_nemo_conv" :
+                                        kind == GGML_NEMO_WRITE ? "kernel_nemo_write" : "kernel_nemo_relu_sqr";
+                    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+                    if (!pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+                    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 0);
+                    if (kind != GGML_NEMO_RELU_SQR) {
+                        for (int i = 0; node->src[i]; ++i)
+                            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[i]), 1+i);
+                    }
+                    if (kind == GGML_NEMO_CONV) {
+                        uint32_t count = node->ne[1];
+                        ggml_metal_encoder_set_bytes(ctx->enc, &count, sizeof(count), 7);
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[0]/128, (count+3)/4, 1, 128, 1, 1);
+                    } else if (kind == GGML_NEMO_WRITE) {
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[1]/128, 1, 1, 128, 1, 1);
+                    } else {
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[0]/256, ggml_nrows(node), 1, 64, 1, 1);
+                    }
+                    break;
+                }
                 GGML_ASSERT(kind == GGML_QWEN4_CONV || kind == GGML_QWEN4_STEP || kind == GGML_QWEN4_INJECT4 ||
                             kind == GGML_QWEN4_POOL4 || kind == GGML_QWEN4_QSA4 ||
                             kind == GGML_QWEN4_MIX4 || kind == GGML_QWEN4_MOE8);
@@ -1808,8 +1831,9 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    const bool grouped = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_GDN4;
-    const char * name = "kernel_qwen4_gdn4";
+    const bool gdp = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_GDP;
+    const bool grouped = gdp || op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_GDN4;
+    const char * name = gdp ? "kernel_nemo_gdp" : "kernel_qwen4_gdn4";
     auto pipeline = grouped ? ggml_metal_library_get_pipeline(lib, name)
                             : ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
     if (grouped && !pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -2556,9 +2580,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
         // Each non-empty tile owns 32 token indices plus a header. Even with
         // one partial tile per expert this fits the existing dense ID scratch.
-        const int n_tiles = (ne21*8 + 31)/32 + 256;
-        const bool compact = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES &&
-                ne02 == 256 && ne20 == 8 && ne21 >= 64 && ne21 <= 32768 && ggml_is_contiguous(op->src[2]);
+        const int n_tiles = (ne21*ne20 + 31)/32 + ne02;
+        const bool mapped = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_ROUTED;
+        const bool compact = (mapped || op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES) &&
+                ((ne02 == 256 && ne20 == 8) || (ne02 == 512 && ne20 == 10)) &&
+                ne21 >= 64 && ne21 <= 32768 && ggml_is_contiguous(op->src[2]);
         // extra buffers for intermediate id mapping
         ggml_metal_buffer_id bid_tpe = bid_dst;
         bid_tpe.offs += ggml_nbytes(op);
@@ -2566,7 +2592,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
-        {
+        if (!mapped) {
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne02,
                 ne10,

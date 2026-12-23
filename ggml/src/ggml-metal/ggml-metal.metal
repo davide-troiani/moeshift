@@ -4708,8 +4708,8 @@ void kernel_mul_mv_t_t_short_impl(
         device       char * dst,
         uint3  tgpig,
         ushort tiisg) {
-    const int r0 = tgpig.x*32 + tiisg;
-    const int r1 = tgpig.y;
+    const int r0 = args.nr0 == 1 ? tgpig.x : tgpig.x*32 + tiisg;
+    const int r1 = args.nr0 == 1 ? tgpig.y*32 + tiisg : tgpig.y;
     const int im = tgpig.z;
 
     if (r0 >= args.ne01) {
@@ -10370,14 +10370,14 @@ kernel void kernel_qwen4_tiles(
         constant ggml_metal_kargs_mul_mm_id_map0 & args,
         device const int * slots, device uint * used, device uint * tiles,
         uint lane [[thread_index_in_threadgroup]]) {
-    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint counts[512];
     threadgroup atomic_uint total;
-    threadgroup uint first[256];
+    threadgroup uint first[512];
     atomic_store_explicit(counts + lane, 0u, memory_order_relaxed);
     if (!lane) atomic_store_explicit(&total, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint n = args.ne21*8;
-    for (uint i = lane; i < n; i += 256) {
+    const uint n = args.ne21*args.ne20;
+    for (uint i = lane; i < n; i += args.ne02) {
         atomic_fetch_add_explicit(counts + slots[i], 1u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -10385,10 +10385,10 @@ kernel void kernel_qwen4_tiles(
     atomic_store_explicit(counts + lane, 0u, memory_order_relaxed);
     const uint base = atomic_fetch_add_explicit(&total, (count + 31)/32, memory_order_relaxed);
     first[lane] = base;
-    for (uint i = 0; i < count; i += 32) tiles[(base + i/32)*33] = (min(32u, count-i) << 8) | lane;
+    for (uint i = 0; i < count; i += 32) tiles[(base + i/32)*33] = (min(32u, count-i) << 9) | lane;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!lane) used[0] = atomic_load_explicit(&total, memory_order_relaxed);
-    for (uint i = lane; i < n; i += 256) {
+    for (uint i = lane; i < n; i += args.ne02) {
         const uint slot = slots[i];
         const uint j = atomic_fetch_add_explicit(counts + slot, 1u, memory_order_relaxed);
         tiles[(first[slot] + j/32)*33 + j%32 + 1] = i;
@@ -10494,9 +10494,9 @@ kernel void kernel_mul_mm_id(
     const bool compact = args.r3 == 0;
     if (compact && tgpig.x >= tpe_u32[0]) return;
     const uint header = compact ? ids_i32[tgpig.x*33] : 0;
-    const int im = compact ? header & 255 : tgpig.z;
+    const int im = compact ? header & 511 : tgpig.z;
     const int r1 = compact ? 0 : tgpig.x*NR1;
-    const int32_t neh1 = compact ? header >> 8 : tpe_u32[im];
+    const int32_t neh1 = compact ? header >> 9 : tpe_u32[im];
     const int start = compact ? tgpig.x*33 + 1 : im*args.ne21 + r1;
 
     if (r1 >= neh1) {
@@ -11118,6 +11118,7 @@ template [[host_name("kernel_mul_mv_id_q5_0_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_q5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<mul_vec_q_n_f32_impl<block_q5_1, N_R0_Q5_1>>>;
 
 template [[host_name("kernel_mul_mv_id_mxfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<N_R0_MXFP4>>>;
+template [[host_name("kernel_mul_mv_id_mxfp4_f32_nemo")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_mxfp4_f32_impl<4>>>;
 template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_nvfp4_f32_impl<N_R0_NVFP4>>>;
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
@@ -11450,9 +11451,68 @@ kernel void kernel_qwen4_router_sort(
     dst[256*row + col] = qwen4_sort<256>(src + 256*row, values, ids, col, 256);
 }
 
+kernel void kernel_nemo_conv(
+        device float * out, device const float * q, device const float * k, device const float * v,
+        device const float4 * w, device const float * history, device float * cache, constant uint & n,
+        uint2 pos [[thread_position_in_grid]]) {
+    const uint c = pos.x;
+    const uint t = pos.y*4;
+    const uint stride = c < 3072 ? 3072 : c < 12288 ? 9216 : 4608;
+    device const float * x = c < 3072 ? q + c : c < 12288 ? k + (c - 3072) : v + (c - 12288);
+    float samples[7];
+    FOR_UNROLL (ushort j = 0; j < 3; ++j) {
+        samples[j] = t ? x[(t-3+j)*stride] : history[c*3+j];
+    }
+    const float4 weights = w[c];
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        if (t+j < n) {
+            samples[j+3] = x[(t+j)*stride];
+            const float y = dot(float4(samples[j], samples[j+1], samples[j+2], samples[j+3]), weights);
+            out[(t+j)*16896+c] = y/(1.0f + exp(-y));
+        }
+    }
+    if (t == 0) {
+        FOR_UNROLL (ushort j = 0; j < 3; ++j) cache[c*3+j] = x[(n-3+j)*stride];
+    }
+}
+
+kernel void kernel_nemo_write(
+        device packed_float3 * dst, device const packed_float3 * streams,
+        device const half * mix, device const float * weights, device const float * update,
+        uint i [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    const float3 x = streams[i];
+    float3 y;
+    FOR_UNROLL (ushort j = 0; j < 3; ++j) {
+        float s = 0;
+        FOR_UNROLL (ushort k = 0; k < 3; ++k) s = fma(float(mix[3*j+k]), x[k], s);
+        y[j] = s + weights[j]*update[i];
+    }
+    dst[i] = y;
+}
+
+kernel void kernel_nemo_index4(
+        device float4 * dst, device const float4 * scores, device const float4 * weights,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    const uint i = pos.y*size.x + pos.x;
+    const uint n = size.y*size.x;
+    float4 parts[4];
+    FOR_UNROLL (ushort h = 0; h < 4; ++h) parts[h] = max(scores[i + n*h], 0.0f)*weights[pos.y][h];
+    dst[i] = parts[0] + parts[1] + parts[2] + parts[3];
+}
+
+kernel void kernel_nemo_relu_sqr(device float4 * data, uint2 pos [[thread_position_in_grid]],
+                                uint2 size [[threads_per_grid]]) {
+    const uint i = pos.y*size.x + pos.x;
+    const float4 y = 16.0f*precise::tanh(max(data[i], 0.0f)/16.0f);
+    data[i] = y*y;
+}
+
 // Four independent rows per SIMD group share each Q/K load. Each lane
 // still accumulates the same four columns and uses the same SIMD reduction.
-kernel void kernel_qwen4_gdn4(
+template<bool gdp>
+kernel void kernel_gdn4(
         constant ggml_metal_kargs_gated_delta_net & args,
         device const float * q,
         device const float * k,
@@ -11467,18 +11527,27 @@ kernel void kernel_qwen4_gdn4(
     const uint row = (group.x*4 + lane.y)*4;
     const uint col = lane.x*4;
     const uint offset = (h*128 + row)*128 + col;
-    q += (h%16)*128 + col;
-    k += (h%16)*128 + col;
+    constexpr uint heads = gdp ? 24 : 32;
+    q += (gdp ? h : h%16)*128 + col;
+    k += (gdp ? h : h%16)*128 + col;
     v += h*128 + row;
+    // GDP pads 64 value rows to a square state. They start at zero and receive zero values.
+    if (gdp && row >= 64) {
+        FOR_UNROLL (ushort r = 0; r < 4; ++r) {
+            *(device float4 *)(dst + args.ne22*heads*128 + offset + r*128) = 0;
+        }
+        return;
+    }
     float s[4][4];
     FOR_UNROLL (ushort j = 0; j < 4; ++j) {
         FOR_UNROLL (ushort r = 0; r < 4; ++r) s[j][r] = state[offset + r*128 + j];
     }
     const float scale = 1.0f / sqrt(128.0f);
     for (int t = 0; t < args.ne22; ++t) {
-        const float decay = exp(g[t*32 + h]);
+        const bool read = !gdp || t%3 == 2;
+        const float decay = !gdp || t%3 == 0 ? exp(g[t*heads + h]) : 1.0f;
         const float4 key = *(device const float4 *) (k + t*args.ns12);
-        const float4 query = *(device const float4 *) (q + t*args.ns02);
+        const float4 query = read ? *(device const float4 *) (q + t*args.ns02) : float4(0);
         const float4 value = *(device const float4 *) (v + t*args.ns22);
         FOR_UNROLL (ushort r = 0; r < 4; ++r) {
             float dot_k = 0;
@@ -11486,21 +11555,27 @@ kernel void kernel_qwen4_gdn4(
                 s[j][r] *= decay;
                 dot_k += s[j][r]*key[j];
             }
-            const float d = (value[r] - simd_sum(dot_k))*b[t*32 + h];
+            const float d = (value[r] - simd_sum(dot_k))*b[t*heads + h];
             float y = 0;
             FOR_UNROLL (ushort j = 0; j < 4; ++j) {
                 s[j][r] += key[j]*d;
-                y += s[j][r]*query[j];
+                if (read) y += s[j][r]*query[j];
             }
-            y = simd_sum(y);
-            if (lane.x == 0) dst[(t*32 + h)*128 + row + r] = y*scale;
+            if (read) {
+                y = simd_sum(y);
+                if (lane.x == 0) dst[(t*heads + h)*128 + row + r] = y*scale;
+            }
         }
     }
-    dst += args.ne22*4096 + offset;
+    dst += args.ne22*heads*128 + offset;
     FOR_UNROLL (ushort j = 0; j < 4; ++j) {
         FOR_UNROLL (ushort r = 0; r < 4; ++r) dst[r*128 + j] = s[j][r];
     }
 }
+
+typedef decltype(kernel_gdn4<false>) kernel_gdn4_t;
+template [[host_name("kernel_qwen4_gdn4")]] kernel kernel_gdn4_t kernel_gdn4<false>;
+template [[host_name("kernel_nemo_gdp")]] kernel kernel_gdn4_t kernel_gdn4<true>;
 
 kernel void kernel_qwen4_sort_blocks(
         constant ggml_metal_kargs_argsort & args,

@@ -4,24 +4,26 @@
 #include "../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
 // Feed identical scores, including ties, to the ordinary Metal sort and the
 // single-token router. Reuse the graph to catch stale generations of IDs.
-static void test_qwen4_decode(ggml_backend_t backend) {
+template<int experts, int used>
+static void test_decode_router(ggml_backend_t backend) {
     auto * ctx = ggml_init({1024*1024, nullptr, true});
-    auto * scores = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 256);
-    auto * sorted = ggml_argsort_top_k(ctx, scores, 8);
+    auto * scores = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, experts);
+    auto * sorted = ggml_argsort_top_k(ctx, scores, used);
     auto * reference = ggml_new_graph(ctx);
     ggml_build_forward_expand(reference, sorted);
     auto * activation = ggml_silu(ctx, ggml_scale(ctx, scores, 0.25f));
     ggml_build_forward_expand(reference, activation);
 
-    auto * selected = ggml_argsort_top_k(ctx, scores, 8);
+    auto * selected = ggml_argsort_top_k(ctx, scores, used);
     auto * mapped = ggml_map_custom2(ctx, selected, selected,
         [](ggml_tensor * dst, const ggml_tensor * src, const ggml_tensor * pred, int, int, void *) {
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < used; ++j) {
                 int32_t id = ((const int32_t *) src->data)[j];
                 ((int32_t *) dst->data)[j] = id == ((const int32_t *) pred->data)[j] ? id : -1;
             }
@@ -33,18 +35,19 @@ static void test_qwen4_decode(ggml_backend_t backend) {
     ggml_build_forward_expand(graph, fused);
     ggml_build_forward_expand(graph, mapped);
     auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
-    std::vector<float> logits(256);
+    std::vector<float> logits(experts);
     for (int step = 0; step < 8; ++step) {
-        for (int i = 0; i < 256; ++i) logits[i] = float((i*(13+step))%71 - 35);
+        for (int i = 0; i < experts; ++i) logits[i] = float((i*(13+step))%71 - 35);
+        if (experts == 512) logits[511-step] = 100;
         ggml_backend_tensor_set(scores, logits.data(), 0, ggml_nbytes(scores));
         if (ggml_backend_graph_compute(backend, reference) != GGML_STATUS_SUCCESS ||
                 ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("Metal router computation failed");
-        int32_t want[8], got[8];
+        int32_t want[used], got[used];
         ggml_backend_tensor_get(sorted, want, 0, sizeof(want));
         ggml_backend_tensor_get(mapped, got, 0, sizeof(got));
-        for (int i = 0; i < 8; ++i) if (want[i] != got[i]) throw std::runtime_error("router order changed");
-        std::vector<float> act(256), ref(256);
+        for (int i = 0; i < used; ++i) if (want[i] != got[i]) throw std::runtime_error("router order changed");
+        std::vector<float> act(experts), ref(experts);
         ggml_backend_tensor_get(activation, ref.data(), 0, ggml_nbytes(activation));
         ggml_backend_tensor_get(fused, act.data(), 0, ggml_nbytes(fused));
         if (act != ref) throw std::runtime_error("scaled SiLU changed the decode activation");
@@ -153,7 +156,7 @@ static void test_qwen4_slots(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
-static void test_qwen4_iq3(ggml_backend_t backend, int k, int m) {
+static void test_expert_projection(ggml_backend_t backend, ggml_type type, int k, int m) {
     ggml_context_ptr ctx(ggml_init({1024*1024, nullptr, true}));
     auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, 1);
     auto * mapped = ggml_map_custom1(ctx.get(), ids,
@@ -165,8 +168,8 @@ static void test_qwen4_iq3(ggml_backend_t backend, int k, int m) {
         }, 1, nullptr);
     mapped->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
     mapped->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
-    auto * weights = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_IQ3_S, k, m, 8);
-    auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, k == 512 ? 8 : 1, 1);
+    auto * weights = ggml_new_tensor_3d(ctx.get(), type, k, m, 8);
+    auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, k == 512 || k == 4096 ? 8 : 1, 1);
     auto * ready = ggml_mul_mat_id(ctx.get(), weights, input, mapped);
     auto * late = ggml_mul_mat_id(ctx.get(), weights, input, mapped);
     ready->op_params[GGML_MOE_PHASE_PARAM] = GGML_MOE_PHASE_RESIDENT;
@@ -193,8 +196,11 @@ static void test_qwen4_iq3(ggml_backend_t backend, int k, int m) {
     std::vector<uint8_t> bytes(ggml_nbytes(weights));
     uint32_t seed = 42;
     for (auto & b : bytes) b = (seed = seed*1664525u + 1013904223u) >> 24;
-    // Random grids and signs, with finite half scales in every block.
-    for (size_t i = 0; i < bytes.size(); i += ggml_type_size(weights->type)) bytes[i+1] = 0x20;
+    // Keep block scales finite for both quantizations.
+    for (size_t i = 0; i < bytes.size(); i += ggml_type_size(type)) {
+        if (type == GGML_TYPE_MXFP4) bytes[i] = 120 + bytes[i]%8;
+        else bytes[i+1] = 0x20;
+    }
     std::vector<float> x(ggml_nelements(input)), got(m*8), expected(m*8);
     for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(i*0.21f);
     int32_t selected[] = {7, 5, 3, 1, 6, 4, 2, 0};
@@ -204,10 +210,10 @@ static void test_qwen4_iq3(ggml_backend_t backend, int k, int m) {
     ggml_backend_tensor_set(weights, bytes.data(), 0, bytes.size());
     ggml_backend_tensor_set(input, x.data(), 0, ggml_nbytes(input));
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
-        throw std::runtime_error("IQ3_S expert computation failed");
+        throw std::runtime_error("expert computation failed");
     ggml_backend_tensor_get(sum, got.data(), 0, ggml_nbytes(sum));
     ggml_backend_tensor_get(plain, expected.data(), 0, ggml_nbytes(plain));
-    if (got != expected) throw std::runtime_error("IQ3_S phase projections changed the Metal reduction");
+    if (got != expected) throw std::runtime_error("phase projections changed the Metal reduction");
     if (mix) {
         got.resize(m);
         expected.resize(m);
@@ -310,6 +316,129 @@ static void test_qwen4_attention(ggml_backend_t backend, int width) {
     ggml_backend_buffer_free(buffer);
 }
 
+// Compare the prefill shortcuts with the ordinary Metal graph, including a
+// partial four-token convolution tile and routes above the 8-bit boundary.
+static void test_nemo_prefill(ggml_backend_t backend) {
+    constexpr int nt = 65;
+    ggml_context_ptr storage(ggml_init({4*1024*1024, nullptr, true}));
+    auto * ctx = storage.get();
+    auto * graph = ggml_new_graph(ctx);
+    std::vector<ggml_tensor *> inputs;
+    auto input = [&](int width, int rows, int planes = 1, ggml_type type = GGML_TYPE_F32) {
+        auto * t = ggml_new_tensor_3d(ctx, type, width, rows, planes);
+        inputs.push_back(t);
+        return t;
+    };
+    struct pair { ggml_tensor * a; ggml_tensor * b; const char * name; };
+    std::vector<pair> cases;
+    auto compare = [&](ggml_tensor * a, ggml_tensor * b, const char * name) {
+        ggml_build_forward_expand(graph, a);
+        ggml_build_forward_expand(graph, b);
+        cases.push_back({a, b, name});
+    };
+
+    auto * routes = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 10, nt);
+    auto * table = input(64, 64, 512, GGML_TYPE_MXFP4);
+    auto * x = input(64, 1, nt);
+    auto * tiled = ggml_mul_mat_id(ctx, table, x, routes);
+    tiled->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+    compare(ggml_mul_mat_id(ctx, table, x, routes), tiled, "Nemo tiled experts");
+
+    auto * scores = input(256, nt, 4);
+    auto * weights = input(4, nt);
+    auto * heads = ggml_cont(ctx, ggml_permute(ctx, scores, 2, 1, 0, 3));
+    auto * ref = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_relu(ctx, heads), weights));
+    ggml_tensor * parts[] = {scores, weights};
+    auto * index = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, nt, 1, 1, parts, 2, nullptr, 1, nullptr);
+    index->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_INDEX4;
+    compare(ggml_cont(ctx, ggml_permute(ctx, ref, 2, 1, 0, 3)), index, "Nemo indexer");
+
+    auto * streams = input(3, 3072);
+    auto * mix = input(3, 3, 1, GGML_TYPE_F16);
+    auto * write = input(1, 3);
+    auto * update = input(1, 3072);
+    ggml_tensor * hc[] = {streams, mix, write, update};
+    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, 3, 3072, 1, 1, hc, 4, nullptr, 1, nullptr);
+    out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_WRITE;
+    compare(ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, write, update)), out, "Nemo stream write");
+    auto * read = input(3, 1);
+    auto * sum = ggml_mul_mat(ctx, read, streams);
+    sum->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_HC;
+    compare(ggml_mul_mat(ctx, read, streams), sum, "Nemo stream read");
+
+    auto * q = input(3072, nt);
+    auto * k = input(9216, nt);
+    auto * v = input(4608, nt);
+    auto * filters = input(4, 16896);
+    auto * history = input(3, 16896);
+    auto * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 16896);
+    auto * qkv = ggml_concat(ctx, ggml_concat(ctx, q, k, 0), v, 0);
+    auto * seq = ggml_concat(ctx, history, ggml_transpose(ctx, qkv), 0);
+    ggml_tensor * conv_inputs[] = {q, k, v, filters, history, state};
+    auto * mixed = ggml_custom_4d(ctx, GGML_TYPE_F32, 16896, nt, 1, 1, conv_inputs, 6, nullptr, 1, nullptr);
+    mixed->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_CONV;
+    compare(ggml_silu(ctx, ggml_ssm_conv(ctx, seq, filters)), mixed, "Nemo convolution");
+    compare(ggml_cont(ctx, ggml_view_2d(ctx, seq, 3, 16896, seq->nb[1], nt*sizeof(float))), state, "Nemo history");
+
+    constexpr int steps = 3*nt, size = 128*128*24;
+    auto * query = input(128, 24, steps);
+    auto * key = input(128, 24, steps);
+    auto * value = input(128, 24, steps);
+    auto * beta = input(1, 24, steps);
+    auto * gate = input(1, 24, steps);
+    auto * initial = input(size, 1);
+    auto * plain = ggml_gated_delta_net(ctx, query, key, value, gate, beta, initial);
+    auto * gdp = ggml_gated_delta_net(ctx, query, key, value, gate, beta, initial);
+    gdp->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_GDP;
+    auto last = [&](ggml_tensor * z) {
+        return ggml_cont(ctx, ggml_view_3d(ctx, z, 64, 24, nt, 128*sizeof(float), 3*z->nb[1], 2*z->nb[1]));
+    };
+    compare(last(plain), last(gdp), "Nemo GDP values");
+    compare(ggml_view_1d(ctx, plain, size, steps*plain->nb[1]),
+            ggml_view_1d(ctx, gdp, size, steps*gdp->nb[1]), "Nemo GDP state");
+
+    auto * a = input(1536, 1536, 1, GGML_TYPE_Q8_0);
+    auto * b = input(1536, 2049);
+    auto * split = ggml_mul_mat(ctx, a, b);
+    split->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_PROJECT;
+    compare(ggml_mul_mat(ctx, a, b), split, "Nemo dense projection");
+
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buffer) throw std::runtime_error("Nemo prefill allocation failed");
+    std::mt19937 rng(31);
+    std::uniform_real_distribution<float> dist(-0.1f, 0.1f);
+    for (auto * t : inputs) {
+        std::vector<float> data(ggml_nelements(t));
+        for (size_t i = 0; i < data.size(); ++i) {
+            float f = dist(rng);
+            if (t == gate) f = (i/24)%3 == 0 ? -std::abs(f) : 0;
+            if (t == beta) f = std::abs(f);
+            if ((t == value && i%128 >= 64) || (t == initial && (i/128)%128 >= 64)) f = 0;
+            data[i] = f;
+        }
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        } else {
+            std::vector<uint8_t> bytes(ggml_nbytes(t));
+            ggml_quantize_chunk(t->type, data.data(), bytes.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+            ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
+        }
+    }
+    int32_t ids[10*nt];
+    for (int i = 0; i < 10*nt; ++i) ids[i] = i%10 == 0 ? 511 : (i*37)%511;
+    ggml_backend_tensor_set(routes, ids, 0, sizeof(ids));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("Nemo prefill failed");
+    for (const auto & test : cases) {
+        std::vector<float> want(ggml_nelements(test.a)), got(ggml_nelements(test.b));
+        ggml_backend_tensor_get(test.a, want.data(), 0, ggml_nbytes(test.a));
+        ggml_backend_tensor_get(test.b, got.data(), 0, ggml_nbytes(test.b));
+        if (want.size() != got.size()) throw std::runtime_error(test.name);
+        for (size_t i = 0; i < want.size(); ++i) {
+            if (!(std::abs(want[i]-got[i]) <= 1e-5f)) throw std::runtime_error(test.name);
+        }
+    }
+}
+
 int main() {
     ggml_backend_load_all();
     auto backend = ggml_backend_init_by_name("MTL0", nullptr);
@@ -369,12 +498,17 @@ int main() {
         test_qwen4_projection(backend, type, 2048, 12288);
         test_qwen4_projection(backend, type, 4096, 2048);
     }
-    test_qwen4_decode(backend);
+    test_decode_router<256, 8>(backend);
+    test_decode_router<512, 10>(backend);
+    test_nemo_prefill(backend);
+    for (int k : {768, 1536, 3072, 4096}) test_qwen4_projection(backend, GGML_TYPE_Q8_0, k, 3072);
     test_qwen4_slot_storage(backend);
     test_qwen4_slots<1>(backend);
     test_qwen4_slots<2>(backend);
     test_qwen4_slots<3>(backend);
-    test_qwen4_iq3(backend, 2048, 512);
-    test_qwen4_iq3(backend, 512, 2048);
+    test_expert_projection(backend, GGML_TYPE_IQ3_S, 2048, 512);
+    test_expert_projection(backend, GGML_TYPE_IQ3_S, 512, 2048);
+    test_expert_projection(backend, GGML_TYPE_MXFP4, 768, 4096);
+    test_expert_projection(backend, GGML_TYPE_MXFP4, 4096, 768);
     ggml_backend_free(backend);
 }

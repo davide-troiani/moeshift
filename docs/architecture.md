@@ -165,12 +165,15 @@ Metal separates selected experts into resident and missing work during
 single-token decode and supported Qwen4 verification batches.
 
 NemoChonk uses the shared two-phase path for its ten selected experts.
-Metal can run the shared FFN and resident experts while SSD reads finish.
+The single-token router reads the incoming streams before attention.
+Metal publishes nine-bit expert IDs and can run attention, the shared
+FFN and resident experts while SSD reads finish.
 Each phase uses the same clamped squared ReLU as prefill. Lookahead only
 runs when the next layer has a router and respects its selection bias.
 NemoChonk shares the macOS dispatch queues for demand and lookahead reads.
-It releases decode windows before reserving the prompt graph and restores
-them after releasing large prompt buffers. A fresh single-sequence prefill
+The [packed prefill path](les/adaptive-prefill.md) reuses the decode allocation
+for direct SSD reads and restores the windows after releasing large prompt
+buffers. A fresh single-sequence prefill
 can share one zero row across recurrent layers. Decode can read a single
 state row directly when it needs no reset or copy.
 

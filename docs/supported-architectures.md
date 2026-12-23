@@ -19,7 +19,7 @@ They can also load directly from GGUF, which may require much more memory.
 |---|---|---|
 | Qwen4-35B-A3B — `qwen4exp` | GSQ-RCO IQ3_XXS | Available in the setup wizard. Short and long text prompts measured on Metal with packed SSD streaming, [selective weight mapping](../configs/README.md#selective-weight-mapping) and MTP off. PNG input with an F16 projector and [explicit MTP](les/qwen4-verification.md) on text were checked separately. |
 | Qwen 3.8 Flash Next — `qwen4exp` | GSQ-RCO IQ3_XXS | Short and long prompts tested; regression comparison produced identical replies |
-| Mistral 5 Nano — `nemochonk` | MXFP4_MOE | Text chat tested on Metal with both Nano 95B-A7B Preview shards and [prepared SSD experts](../configs/nemochonk.json), including consecutive requests, prompt caching on and off, and a 169-token prompt across two batches. Sparse attention tested with synthetic weights. |
+| Mistral 5 Nano — `nemochonk` | MXFP4_MOE | Text chat tested on Metal with both Nano 95B-A7B Preview shards and [prepared SSD experts](../configs/nemochonk.json), including consecutive requests, prompt caching on and off, and a 169-token prompt across two batches. The uncached [long prompt](../benchmarks/long.json) exercised sparse attention on 5,984 tokens in one batch. The run reached the 512-token limit during reasoning. |
 | Inkling 2 Mini — `inkling2_loop` | UD-Q4_K_XL | Available in the setup wizard. Short and long prompts tested with shared loop decode windows and prepared experts on Apple Silicon. See the [Inkling configuration](../configs/inkling-2-mini.json). |
 
 Qwen3.6-35B-A3B (`qwen35moe`) is available through manual configuration.

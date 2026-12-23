@@ -11,6 +11,11 @@
 
 #import <Metal/Metal.h>
 
+#if defined(GGML_USE_ACCELERATE) && defined(__aarch64__)
+#include <Accelerate/Accelerate.h>
+#include <arm_neon.h>
+#endif
+
 #include "bridge.h"
 
 #undef MIN
@@ -526,13 +531,15 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             GGML_ASSERT(count <= QWEN4_ROUTER_WORDS && ggml_nbytes(t) <= QWEN4_ROUTER_BYTES);
             const int end = next_decode_map(gf, map + 1);
             const int split = next_missing(gf, map + 1, end);
-            const int32_t * table = NULL;
+            int32_t * table = NULL;
             if (t->op_params[8] == GGML_QWEN4_HITS && split < end) {
                 memcpy(&table, t->op_params + 9, sizeof(table));
             }
             // One atomic word per ID. The generation and ID are observed together,
             // so the host never reads the router's temporary graph buffers.
-            uint32_t args[2] = { n, (uint32_t)(++ctx->router_value << 8) };
+            // NemoChonk selects among 512 experts. Reserve nine low bits for the ID.
+            const uint32_t id_mask = 511u;
+            uint32_t args[2] = { n, (uint32_t)(++ctx->router_value << 9) };
             struct ggml_metal_buffer_id mailbox = {ctx->router, 0};
             ggml_metal_encoder_t enc = ggml_metal_encoder_init(prev, false);
             ggml_metal_encoder_set_pipeline(enc, pub);
@@ -541,7 +548,8 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             ggml_metal_encoder_set_buffer(enc, mailbox, 2);
             ggml_metal_encoder_set_bytes(enc, args, sizeof(args), 3);
             int32_t none = -1;
-            ggml_metal_encoder_set_bytes(enc, table ? table : &none, table ? 256*sizeof(int32_t) : sizeof(none), 4);
+            const size_t experts = t->op_params[11] == 512 ? 512 : 256;
+            ggml_metal_encoder_set_bytes(enc, table ? table : &none, table ? experts*sizeof(int32_t) : sizeof(none), 4);
             uint32_t hits = table != NULL;
             ggml_metal_encoder_set_bytes(enc, &hits, sizeof(hits), 5);
             ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, count, 1, 1);
@@ -576,14 +584,14 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
             }
             for (int j = 0; j < (int) count;) {
                 uint32_t word = __atomic_load_n(words + j, __ATOMIC_ACQUIRE);
-                if ((word & ~255u) == args[1]) {
-                    ids[j++] = word & 255;
+                if ((word & ~id_mask) == args[1]) {
+                    ids[j++] = word & id_mask;
                     continue;
                 }
                 if (ggml_time_us() - start > 3000) {
                     [prev waitUntilCompleted];
                     if (prev.status != MTLCommandBufferStatusCompleted ||
-                            (__atomic_load_n(words + j, __ATOMIC_ACQUIRE) & ~255u) != args[1]) {
+                            (__atomic_load_n(words + j, __ATOMIC_ACQUIRE) & ~id_mask) != args[1]) {
                         GGML_LOG_ERROR("%s: failed to read router IDs, Metal status %d\n", __func__, (int) prev.status);
                         memset(slots.data, 0, ggml_nbytes(t));
                         ctx->mapped.signaledValue = ctx->router_value;
@@ -624,6 +632,195 @@ static enum ggml_status decode_layers(ggml_metal_t ctx, struct ggml_cgraph * gf,
     return GGML_STATUS_SUCCESS;
 }
 
+#if defined(GGML_USE_ACCELERATE) && defined(__aarch64__)
+static bool nemo_project(const struct ggml_tensor * t) {
+    const bool routed = t->op == GGML_OP_MUL_MAT_ID && t->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES &&
+        t->src[0]->type == GGML_TYPE_MXFP4 && t->src[0]->ne[2] == 512 && t->ne[1] == 10 &&
+        t->ne[2] >= 2048 && t->ne[2] <= 8192 && t->src[1]->type == GGML_TYPE_F32 &&
+        (t->src[1]->ne[1] == 1 || t->src[1]->ne[1] == 10) && ggml_is_contiguous(t->src[2]) &&
+        ggml_backend_buffer_is_host_addressable(t->src[2]->buffer) && ggml_is_contiguous(t->src[1]) &&
+        ((t->ne[0] == 4096 && t->src[0]->ne[0] == 768) || (t->ne[0] == 768 && t->src[0]->ne[0] == 4096));
+    return (routed || (t->op == GGML_OP_MUL_MAT && t->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_PROJECT)) &&
+        ggml_backend_buffer_is_host_addressable(t->buffer) &&
+        ggml_backend_buffer_is_host_addressable(t->src[0]->buffer) &&
+        ggml_backend_buffer_is_host_addressable(t->src[1]->buffer);
+}
+
+static void nemo_sgemm(const struct ggml_tensor * op, int first, float * temp) {
+    const int m = op->ne[1] - first;
+    const int n = op->ne[0];
+    const int k = op->src[0]->ne[0];
+    const float * src = (const float *) op->src[1]->data + (size_t) first*k;
+    float * dst = (float *) op->data + (size_t) first*n;
+    float * a = temp;
+    float * b = a + (size_t) m*k;
+    const uint8_t * w = op->src[0]->data;
+    dispatch_apply(24, DISPATCH_APPLY_AUTO, ^(size_t ith) {
+        const int n0 = n*ith/24;
+        const int n1 = n*(ith+1)/24;
+        for (int i = n0*k/32; i < n1*k/32; ++i) {
+            const uint8_t * q = w + i*34;
+            const float16x8_t d = vld1q_dup_f16((const __fp16 *)q);
+            for (int j = 0; j < 32; j += 8) {
+                int16x8_t v = vmovl_s8(vld1_s8((const int8_t *)q + j + 2));
+                float16x8_t y = vmulq_f16(vcvtq_f16_s16(v), d);
+                vst1q_f32(b + i*32 + j, vcvt_f32_f16(vget_low_f16(y)));
+                vst1q_f32(b + i*32 + j + 4, vcvt_f32_f16(vget_high_f16(y)));
+            }
+        }
+        // Match the half inputs of the Metal matrix kernel.
+        const int lo = m*ith/24*k, hi = m*(ith+1)/24*k;
+        for (int i = lo; i < hi; i += 4) {
+            vst1q_f32(a + i, vcvt_f32_f16(vcvt_f16_f32(vld1q_f32(src + i))));
+        }
+    });
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k, 1, a, k, b, k, 0, dst, n);
+}
+
+// The densest experts have enough rows to amortize a CPU matrix multiplication.
+// Fill the existing compact Metal tile list with the remaining routes.
+struct nemo_expert {
+    int id, count, start;
+};
+
+static int nemo_routes(struct ggml_tensor * t, struct nemo_expert * experts, int * routes) {
+    const int * ids = (const int *) t->src[2]->data;
+    const int n = t->ne[2]*10;
+    int pos[512] = {0};
+    for (int i = 0; i < n; ++i) {
+        GGML_ASSERT((unsigned) ids[i] < 512);
+        ++pos[ids[i]];
+    }
+    int begin = 0;
+    for (int e = 0; e < 512; ++e) {
+        experts[e] = (struct nemo_expert){e, pos[e], begin};
+        pos[e] = begin;
+        begin += experts[e].count;
+    }
+    for (int i = 0; i < n; ++i) routes[pos[ids[i]]++] = i;
+    qsort_b(experts, 512, sizeof(*experts), ^int(const void * a, const void * b) {
+        return ((const struct nemo_expert *) b)->count - ((const struct nemo_expert *) a)->count;
+    });
+    int cpu = 0, rows = 0;
+    while (cpu < 512 && rows < n*3/10 && experts[cpu].count >= 256 && experts[cpu].count <= t->ne[2]) {
+        rows += experts[cpu++].count;
+    }
+    int * used = (int *) ((char *) t->data + ggml_nbytes(t));
+    int * tiles = (int *) ((char *) used + ggml_metal_op_mul_mat_id_extra_tpe(t));
+    int nt = 0;
+    for (int e = cpu; e < 512; ++e) {
+        for (int i = 0; i < experts[e].count; i += 32) {
+            const int count = MIN(32, experts[e].count-i);
+            tiles[nt*33] = (count<<9) | experts[e].id;
+            memcpy(tiles + nt*33 + 1, routes + experts[e].start + i, count*sizeof(int));
+            ++nt;
+        }
+    }
+    *used = nt;
+    return cpu;
+}
+
+static void nemo_sgemm_id(const struct ggml_tensor * t, const struct nemo_expert * experts, int cpu,
+                          const int * routes, float * temp) {
+    const int n = t->ne[0], k = t->src[0]->ne[0];
+    const int stride = t->src[1]->ne[1] == 1 ? 10 : 1;
+    const float * src = (const float *) t->src[1]->data;
+    float * dst = (float *)t->data;
+    for (int e = 0; e < cpu; ++e) {
+        const int m = experts[e].count;
+        const int * ids = routes + experts[e].start;
+        float * a = temp;
+        float * b = a + m*k;
+        float * c = b + n*k;
+        const uint8_t * w = (const uint8_t *) t->src[0]->data + experts[e].id*t->src[0]->nb[2];
+        dispatch_apply(24, DISPATCH_APPLY_AUTO, ^(size_t ith) {
+            const int8x16_t table = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            const int lo = n*k/32*ith/24, hi = n*k/32*(ith+1)/24;
+            for (int i = lo; i < hi; ++i) {
+                const uint8_t * block = w + i*17;
+                const uint8x16_t data = vld1q_u8(block+1);
+                const float32x4_t scale = vdupq_n_f32(GGML_E8M0_TO_FP32_HALF(*block));
+                for (int j = 0; j < 2; ++j) {
+                    const int8x16_t v = vqtbl1q_s8(table, j ? vshrq_n_u8(data, 4) : vandq_u8(data, vdupq_n_u8(15)));
+                    for (int p = 0; p < 2; ++p) {
+                        const int16x8_t s = vmovl_s8(p ? vget_high_s8(v) : vget_low_s8(v));
+                        for (int r = 0; r < 2; ++r) {
+                            const int32x4_t z = vmovl_s16(r ? vget_high_s16(s) : vget_low_s16(s));
+                            const float32x4_t y = vmulq_f32(scale, vcvtq_f32_s32(z));
+                            vst1q_f32(b+i*32+j*16+p*8+r*4, vcvt_f32_f16(vcvt_f16_f32(y)));
+                        }
+                    }
+                }
+            }
+            const int r0 = m*ith/24, r1 = m*(ith+1)/24;
+            for (int i = r0; i < r1; ++i) {
+                const float * x = src + (ids[i]/stride)*k;
+                for (int j = 0; j < k; j+=4) vst1q_f32(a + i*k+j, vcvt_f32_f16(vcvt_f16_f32(vld1q_f32(x+j))));
+            }
+        });
+        cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k, 1, a, k, b, k, 0, c, n);
+        dispatch_apply(16, DISPATCH_APPLY_AUTO, ^(size_t ith) {
+            const int r0 = m*ith/16, r1 = m*(ith+1)/16;
+            for (int i = r0; i < r1; ++i) memcpy(dst + ids[i]*n, c + i*n, n*sizeof(float));
+        });
+    }
+}
+
+static enum ggml_status nemo_graph(ggml_metal_t ctx, struct ggml_cgraph * gf, float * temp) {
+    ggml_metal_synchronize(ctx);
+    if (ctx->has_error) return GGML_STATUS_FAILED;
+    id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+    for (int first = 0; first < gf->n_nodes;) {
+        if (ctx->abort_callback && ctx->abort_callback(ctx->abort_callback_data)) return GGML_STATUS_ABORTED;
+        struct ggml_tensor * t = gf->nodes[first];
+        const bool split = nemo_project(t);
+        int end = first + 1;
+        while (!split && end < gf->n_nodes && !nemo_project(gf->nodes[end])) ++end;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [queue commandBufferWithUnretainedReferences];
+            struct ggml_tensor gpu, x;
+            struct ggml_cgraph part = *gf;
+            struct ggml_tensor * list[] = { &gpu };
+            const bool routed = split && t->op == GGML_OP_MUL_MAT_ID;
+            struct nemo_expert experts[512];
+            int cpu_experts = 0;
+            if (split) {
+                gpu = *t;
+                if (routed) {
+                    cpu_experts = nemo_routes(t, experts, (int *)temp);
+                    gpu.op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_ROUTED;
+                } else {
+                    x = *t->src[1];
+                    x.ne[1] = gpu.ne[1] = (t->ne[1]*2/3 + 31)/32*32;
+                    gpu.src[1] = &x;
+                }
+                part.nodes = list;
+                part.n_nodes = 1;
+            }
+            ggml_metal_op_t ops = ggml_metal_op_init(ctx->dev, cmd, &part, split ? 0 : first, split ? 1 : end,
+                    ctx->use_fusion, ctx->use_concurrency, 0, ctx->debug_graph, ctx->debug_fusion);
+            for (int i = 0; i < ggml_metal_op_n_nodes(ops);) {
+                const int n = ggml_metal_op_encode(ops, i);
+                GGML_ASSERT(n > 0);
+                i += n;
+            }
+            ggml_metal_op_free(ops);
+            [cmd commit];
+            if (routed) nemo_sgemm_id(t, experts, cpu_experts, (int *)temp, temp + t->ne[2]*10);
+            else if (split) nemo_sgemm(t, gpu.ne[1], temp);
+            [cmd waitUntilCompleted];
+            if (cmd.status != MTLCommandBufferStatusCompleted) {
+                GGML_LOG_ERROR("%s: Metal prefill failed: %s\n", __func__, cmd.error.localizedDescription.UTF8String);
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+        }
+        first = end;
+    }
+    return GGML_STATUS_SUCCESS;
+}
+#endif
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -651,6 +848,29 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     const int map = next_decode_map(gf, 0);
     if (map < gf->n_nodes) return decode_layers(ctx, gf, map);
+
+#if defined(GGML_USE_ACCELERATE) && defined(__aarch64__)
+    // Split large Nano projections on unified memory. Reuse a single temporary
+    // across the graph and release it before the decode windows become active.
+    size_t scratch = 0;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        if (nemo_project(t)) {
+            size_t bytes = t->op == GGML_OP_MUL_MAT_ID ?
+                sizeof(float)*(4096*768 + (4096 + 768 + 10)*t->ne[2]) :
+                sizeof(float)*t->src[0]->ne[0]*(t->ne[0] + (t->ne[1]+2)/3);
+            scratch = MAX(scratch, bytes);
+        }
+    }
+    if (scratch) {
+        float * tmp = malloc(scratch);
+        if (tmp) {
+            enum ggml_status status = nemo_graph(ctx, gf, tmp);
+            free(tmp);
+            return status;
+        }
+    }
+#endif
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
     // the first n_nodes_0 are encoded and submitted for processing directly by the calling thread

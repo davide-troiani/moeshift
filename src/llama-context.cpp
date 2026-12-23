@@ -2536,6 +2536,13 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
+    // Qwen4-35B uses batched projections and recurrence. A longer prompt
+    // grows the tensors, but the graph still has the same nodes per layer.
+    // Keep the existing per-tensor allowance for the scheduler and both graphs.
+    if (model.arch == LLM_ARCH_QWEN4EXP && moe_slots && model.hparams.n_embd == 2048 &&
+            model.hparams.n_expert == 256 && model.hparams.n_expert_used == 8) {
+        return std::max<uint32_t>(1024u, 32u * model.n_tensors());
+    }
     if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_NEMOCHONK) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }

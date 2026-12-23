@@ -47,6 +47,9 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
     auto * top = ggml_top_k(ctx, expanded, 2051);
     top->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_QSA4;
     compare(ggml_top_k(ctx, expanded, 2051), top, "top_k");
+    auto * selected = ggml_top_k(ctx, fast, 2051);
+    selected->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_QSA4;
+    compare(top, selected, "top_k_set");
 
     auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, nt);
     auto * gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 8192, nt);
@@ -64,6 +67,16 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
     auto * mix = ggml_custom_4d(ctx, GGML_TYPE_F32, 2048, nt, 1, 1, hc, 2, nullptr, 1, nullptr);
     mix->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_MIX4;
     compare(ggml_scale(ctx, mixed, 0.25f), mix, "hc");
+
+    auto * up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 256, 8192);
+    auto * lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, nt);
+    auto projection = [&](bool fuse) {
+        ggml_tensor * src[] = { x, ggml_mul_mat(ctx, up, lo), lo };
+        auto * y = ggml_custom_4d(ctx, GGML_TYPE_F32, 2048, nt, 1, 1, src, fuse ? 3 : 2, nullptr, 1, nullptr);
+        y->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_MIX4;
+        return y;
+    };
+    compare(projection(false), projection(true), "hc_project");
 
     auto * packed = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 260, nt);
     auto * inject = ggml_view_2d(ctx, packed, 4, nt, packed->nb[1], 256*sizeof(float));
@@ -108,7 +121,9 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
         return ggml_flash_attn_ext(ctx, query, ggml_permute(ctx, a, 0, 2, 1, 3),
                 ggml_permute(ctx, c, 0, 2, 1, 3), mask, 1.0f/16, 0, 0);
     };
-    compare(attn(key, value), attn(ggml_cast(ctx, key, GGML_TYPE_F16), ggml_cast(ctx, value, GGML_TYPE_F16)), "attention");
+    auto * tiled_attn = attn(ggml_cast(ctx, key, GGML_TYPE_F16), ggml_cast(ctx, value, GGML_TYPE_F16));
+    tiled_attn->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+    compare(attn(key, value), tiled_attn, "attention");
 
     // Check both the single-token result and the in-place state update.
     constexpr int D = 128*128*32;
@@ -180,7 +195,7 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
     if (!buffer) throw std::runtime_error("Metal allocation failed");
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> random(-1, 1);
-    for (auto * t : {x, gate, q, k, qkv, g, b, s, query, key, value, dots, bias, mask, cells, experts, weights, gamma, packed, conv_w, history, tile_w, tile_x}) {
+    for (auto * t : {x, gate, q, k, qkv, g, b, s, query, key, value, dots, bias, mask, cells, experts, weights, gamma, packed, conv_w, history, tile_w, tile_x, up, lo}) {
         std::vector<float> data(ggml_nelements(t));
         for (size_t i = 0; i < data.size(); ++i) {
             float f = random(rng);
@@ -189,7 +204,12 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
             if (t == b) f = std::abs(f);
             if (t == dots && (i/blocks)%3 == 0) f = std::round(f);
             if (t == bias) f = i%blocks == 0 ? 1e9f : 0;
-            if (t == mask) f = i%width > 2200 + (i/width)*4 || i%7 == 0 ? -INFINITY : 0;
+            if (t == mask) {
+                f = i%width > 2200 + (i/width)*4 || i%7 == 0 ? -INFINITY : 0;
+                if (width > 6144 && (i/width)%2 == 0) {
+                    f = (i/width) && (i*37)%width < 2192 ? 0 : -INFINITY;
+                }
+            }
             data[i] = f;
         }
         if (t == cells) {
@@ -221,6 +241,19 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
     bool ok = true;
     for (const auto & t : tests) {
         if (ggml_nbytes(t.optimized) != ggml_nbytes(t.reference)) throw std::runtime_error("size mismatch");
+        if (t.optimized == selected) {
+            // TOP_K does not specify output order. Compare complete sets,
+            // including the exact cells selected from ties at the cutoff.
+            std::vector<int32_t> a(ggml_nelements(top)), b(a.size());
+            ggml_backend_tensor_get(top, a.data(), 0, ggml_nbytes(top));
+            ggml_backend_tensor_get(selected, b.data(), 0, ggml_nbytes(selected));
+            for (size_t i = 0; i < a.size(); i += top->ne[0]) {
+                std::sort(a.begin()+i, a.begin()+i+top->ne[0]);
+                std::sort(b.begin()+i, b.begin()+i+top->ne[0]);
+            }
+            if (a != b) throw std::runtime_error("QSA selection mismatch");
+            continue;
+        }
         std::vector<float> expected(ggml_nbytes(t.reference)/sizeof(float)), result(expected.size());
         ggml_backend_tensor_get(t.reference, expected.data(), 0, ggml_nbytes(t.reference));
         ggml_backend_tensor_get(t.optimized, result.data(), 0, ggml_nbytes(t.optimized));
@@ -241,12 +274,81 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
     return ok;
 }
 
+// Exercise both output partitions and an incomplete final 32-token panel.
+static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m) {
+    constexpr int n = 1025;
+    auto * ctx = ggml_init({4*1024*1024, nullptr, true});
+    auto * graph = ggml_new_graph(ctx);
+    const bool routed = m == 512 || k == 512;
+    auto * ids = routed ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n) : nullptr;
+    auto * w = ggml_new_tensor_3d(ctx, type, k, m, routed ? 256 : 1);
+    auto * x = routed ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, k == 512 ? 8 : 1, n)
+                      : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    auto project = [&]() { return routed ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x); };
+    auto * reference = project();
+    auto * split = project();
+    split->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+    ggml_build_forward_expand(graph, reference);
+    ggml_build_forward_expand(graph, split);
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buffer) throw std::runtime_error("Metal allocation failed");
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> random(-1, 1);
+    std::vector<float> data;
+    std::vector<uint8_t> bytes(w->nb[2]);
+    if (routed) {
+        // The IQ blocks start with a half scale. Vary the
+        // scale across experts so that a wrong expert index fails the test.
+        for (auto & v : bytes) v = rng() & 255;
+        for (int e = 0; e < 256; ++e) {
+            const auto scale = ggml_fp32_to_fp16((e+1)*1e-5f);
+            for (size_t j = 0; j < bytes.size(); j += ggml_type_size(type)) {
+                std::memcpy(bytes.data()+j, &scale, sizeof(scale));
+            }
+            ggml_backend_tensor_set(w, bytes.data(), e*bytes.size(), bytes.size());
+        }
+        std::vector<int32_t> routes(n*8);
+        for (int t = 0; t < n; ++t) {
+            for (int i = 0; i < 8; ++i) {
+                routes[t*8+i] = i < 2 ? 255-i : (t*17+i)%251;
+            }
+        }
+        ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+    } else {
+        data.resize(ggml_nelements(w));
+        for (auto & v : data) v = random(rng);
+        ggml_quantize_chunk(type, data.data(), bytes.data(), 0, m, k, nullptr);
+        ggml_backend_tensor_set(w, bytes.data(), 0, bytes.size());
+    }
+    data.resize(ggml_nelements(x));
+    for (auto & v : data) v = random(rng);
+    ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("graph failed");
+    std::vector<float> expected(ggml_nelements(reference)), result(expected.size());
+    ggml_backend_tensor_get(reference, expected.data(), 0, ggml_nbytes(reference));
+    ggml_backend_tensor_get(split, result.data(), 0, ggml_nbytes(split));
+    const bool match = std::memcmp(expected.data(), result.data(), ggml_nbytes(reference)) == 0;
+    std::printf("projection %s %dx%dx%d match=%d\n", ggml_type_name(type), k, m, n, match);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return match;
+}
+
 int main() {
     ggml_backend_load_all();
     auto backend = ggml_backend_init_by_name("MTL0", nullptr);
     if (!backend) throw std::runtime_error("Metal is required");
     bool ok = true;
-    for (int width : {3072, 4352}) ok &= test_qwen4(backend, width);
+    for (int width : {3072, 4352, 6144, 12544, 65536, 67584, 78848}) ok &= test_qwen4(backend, width);
+    for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
+        ok &= test_projection(backend, type, 4096, 2048);
+    }
+    ok &= test_projection(backend, GGML_TYPE_Q8_0, 8192, 260);
+    ok &= test_projection(backend, GGML_TYPE_Q5_K, 2048, 12288);
+    for (auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
+        ok &= test_projection(backend, type, 2048, 512);
+        ok &= test_projection(backend, type, 512, 2048);
+    }
     ggml_backend_free(backend);
     return ok ? 0 : 1;
 }

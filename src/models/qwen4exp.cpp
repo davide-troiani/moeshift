@@ -336,8 +336,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
     lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
     ggml_tensor * logits = build_lora_mm(w_up, lo);
     if (use_35b() && hc == 4 && ggml_is_contiguous(logits) && ggml_is_contiguous(xn)) {
-        ggml_tensor * inputs[] = { xn, logits };
-        auto * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, nt, 1, 1, inputs, 2,
+        // Keep the low-rank input live through the fused Metal projection.
+        const bool fuse = logits->op == GGML_OP_MUL_MAT && logits->src[0]->type == GGML_TYPE_Q8_0 &&
+                lo->ne[0] == 256 && logits->src[1] == lo;
+        ggml_tensor * inputs[] = { xn, logits, lo };
+        auto * mixed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, nt, 1, 1, inputs, fuse ? 3 : 2,
                 [](ggml_tensor * dst, int, int, void *) {
                     const float * x = (const float *) dst->src[0]->data;
                     const float * g = (const float *) dst->src[1]->data;
@@ -1068,7 +1071,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2,
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
-    gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    const bool direct_gate = use_35b() && n_tokens >= 256 && n_embd_head == 256 && n_head == 16;
+    if (!direct_gate) {
+        gate = ggml_cont_2d(ctx0, gate, n_embd_head * n_head, n_tokens);
+    }
     cb(gate, "gate_reshaped", il);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
@@ -1102,6 +1108,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_pregate", il);
 
     ggml_tensor * gate_sigmoid = ggml_sigmoid(ctx0, gate);
+    if (direct_gate) {
+        gate_sigmoid = ggml_reshape_2d(ctx0, gate_sigmoid, n_embd_head * n_head, n_tokens);
+    }
     cb(gate_sigmoid, "gate_sigmoid", il);
 
     cur = ggml_mul(ctx0, cur, gate_sigmoid);
@@ -1555,12 +1564,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
             hist, hc_dim, il);
 
+    // Transpose the history and activation once. All dilated taps are
+    // contiguous views of this layout for a single sequence.
+    const bool shared = use_35b() && n_seqs == 1 && n_seq_tokens >= 256;
+    if (shared) padded = ggml_cont(ctx0, ggml_transpose(ctx0, padded));
     ggml_tensor * conv_out = nullptr;
     for (int64_t k = 0; k < kern; ++k) {
         // tap k reads (kern-1-k)*dilation positions back
         const int64_t start = hist - (kern - 1 - k) * dil;
 
-        ggml_tensor * shifted = ggml_cont(ctx0,
+        ggml_tensor * shifted = shared ? ggml_view_2d(ctx0, padded, hc_dim, n_seq_tokens,
+                padded->nb[1], start*padded->nb[1]) : ggml_cont(ctx0,
                 ggml_transpose(ctx0,
                         ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs,
                                 padded->nb[1], padded->nb[2],
@@ -1582,7 +1596,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     }
 
     conv_out = ggml_silu(ctx0, conv_out);
-    conv_out = ggml_reshape_3d(ctx0, ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
+    conv_out = ggml_reshape_3d(ctx0, shared ? conv_out : ggml_cont(ctx0, conv_out), n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));

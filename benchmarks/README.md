@@ -48,6 +48,26 @@ never overwritten; use `--output benchmarks/benchmark-results-2.json` for anothe
 session. No upload occurs automatically. Review the JSON, then attach it to an
 issue. Generated reports in this folder are ignored by Git.
 
+## Qwen4 long-context check
+
+For a separate local check of the 65,536-cell boundary, use a context large
+enough for the expanded prompt and reply, for example 98,304 tokens. Set
+`env.LLAMA_MOE_QUIET` to `0` in the model configuration for batch diagnostics.
+
+```sh
+python3 benchmarks/qwen4-memory.py --binary ./build/bin/moeshift \
+  --model qwen4-35b-a3b-gsq-rco-iq3-xxs --prompt long --prompt-copies 13
+```
+
+This repeats the user text inside one message, separated by blank lines.
+With the Qwen4 template this exercises about 79k input tokens. It keeps
+prompt caching off. The runner reports the reply SHA-256, token counts,
+throughput and peak worker footprint. Use `--expect-sha256` for repeat
+checks of the same request. With 3,072-token batches, inspect the difference
+between successive elapsed times around 61,440, 64,512, 67,584 and 70,656
+tokens. Exclude the shorter final batch from comparisons of equal work.
+Keep this stress test separate from the fixed community benchmark.
+
 ## Fixed requests and measurements
 
 Both curl examples and the runner read the exact same saved payloads:

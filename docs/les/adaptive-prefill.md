@@ -55,6 +55,31 @@ so Metal can use a layer directly while the next one loads. With the
 ordinary layout, Qwen4-35B-A3B copies disjoint experts from the staged
 layer into their slots concurrently.
 
+### Qwen4-35B-A3B on Apple Silicon
+
+On M4 Pro, large packed prefill batches (1,024 to 4,096 tokens) can split
+projections between Metal and the CPU's Scalable Matrix Extension (SME).
+Metal prepares half-precision operands using the same conversions as its
+matrix kernel. The CPU accumulates in FP32, in the same order, and writes
+disjoint output columns or complete 32-token tiles of busy experts. The
+backend checks the device, vector width, storage and tensor layouts before
+splitting the work. Other devices use Metal for the projections.
+
+For Qwen4 sparse attention, the indexer selects 2,051 cells per query.
+Long rows use a fixed-size histogram to find the cutoff one byte at a time.
+The selection preserves the order of the original 1,024-cell runs when
+resolving ties. Only membership matters when constructing the mask.
+Above 65,536 cells the attention kernel continues to share keys and values
+across the eight query heads of each KV head. It skips groups of eight
+fully masked cells and retains the original 64-cell softmax steps.
+The persistent K and V formats still come from the JSON configuration.
+
+With the same batch size, additional context still increases the cost of
+scanning scores and masks. To check for a sudden slowdown, compare adjacent
+batches using the differences in token counts and elapsed times from
+`prompt processing`. The logged tokens per second are cumulative.
+See the [long-context check](../../benchmarks/README.md#qwen4-long-context-check).
+
 The tiled Metal Flash Attention kernel looks up Inkling's relative bias from
 the projected table as it consumes each causal or sliding-window mask tile.
 The [Inkling preset](../../configs/inkling-2-mini.json) uses a 3,072-token batch

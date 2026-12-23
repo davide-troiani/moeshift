@@ -160,6 +160,13 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual([r['cache_prompt'] for r in requests], [False]*4 + [True])
         self.assertEqual(requests[0]['messages'], json.loads((ROOT / 'benchmarks/short.json').read_text())['messages'])
 
+        repeated = subprocess.run(command + [digest, '--prompt-copies', '4'], capture_output=True, text=True, timeout=20)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        message = requests[0]['messages'][0]
+        request = [e['request'] for e in self.read_events() if 'request' in e][-1]
+        self.assertEqual(request['messages'], [dict(message, content='\n\n'.join([message['content']] * 4))])
+        self.assertFalse(request['cache_prompt'])
+
     def test_sequence_medians_and_privacy(self):
         result = self.run_benchmark()
         self.assertEqual(result.returncode, 0, result.stderr)

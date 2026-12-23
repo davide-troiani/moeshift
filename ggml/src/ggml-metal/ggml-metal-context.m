@@ -477,7 +477,7 @@ static int next_missing(struct ggml_cgraph * gf, int from, int end) {
 static void encode_ops(ggml_metal_t ctx, struct ggml_cgraph * gf, int first, int end,
                        id<MTLCommandBuffer> cmd, size_t offset) {
     ggml_metal_op_t ops = ggml_metal_op_init(ctx->dev, cmd, gf, first, end, ctx->use_fusion,
-            ctx->use_concurrency, ctx->capture_compute, ctx->debug_graph, ctx->debug_fusion);
+            ctx->use_concurrency, ctx->capture_started, ctx->debug_graph, ctx->debug_fusion);
     ggml_metal_op_qwen4(ops, (struct ggml_metal_buffer_id) { ctx->router, offset }, ctx->decode_rows);
     for (int i = 0; i < ggml_metal_op_n_nodes(ops);) {
         const int n = ggml_metal_op_encode(ops, i);
@@ -821,7 +821,7 @@ static enum ggml_status nemo_graph(ggml_metal_t ctx, struct ggml_cgraph * gf, fl
 }
 #endif
 
-enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+static enum ggml_status compute_graph(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
         return GGML_STATUS_FAILED;
@@ -845,9 +845,6 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
-
-    const int map = next_decode_map(gf, 0);
-    if (map < gf->n_nodes) return decode_layers(ctx, gf, map);
 
 #if defined(GGML_USE_ACCELERATE) && defined(__aarch64__)
     // Split large Nano projections on unified memory. Reuse a single temporary
@@ -1036,6 +1033,308 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     return GGML_STATUS_SUCCESS;
 }
 
+#if defined(__aarch64__) && TARGET_OS_OSX && __has_include(<arm_sme.h>)
+#include <arm_sme.h>
+#include <stdatomic.h>
+#include <sys/sysctl.h>
+
+__attribute__((target("sme"))) __arm_locally_streaming
+static bool sme_512(void) {
+    return svcntw() == 16;
+}
+
+// These partitions are tuned for M4 Pro with shared, CPU-visible storage.
+// Give SME at most 7/16 of the routed tiles, bounded by the panel workspace.
+enum { SME_EXPERTS = 16 };
+static int sme_tiles(int rows) { return rows*7/64; }
+
+static bool sme_device(ggml_metal_device_t dev) {
+    const struct ggml_metal_device_props * props = ggml_metal_device_get_props(dev);
+    if (props->device_id != GGML_METAL_DEVICE_M4_PRO || !props->has_simdgroup_mm ||
+            !props->use_shared_buffers || props->has_tensor) return false;
+
+    static dispatch_once_t once;
+    static bool supported;
+    dispatch_once(&once, ^{
+        int sme = 0;
+        size_t size = sizeof(sme);
+        supported = sysctlbyname("hw.optional.arm.FEAT_SME", &sme, &size, NULL, 0) == 0 && sme && sme_512();
+    });
+    return supported;
+}
+
+static int sme_columns(const struct ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) return 0;
+    const bool routed = op->op == GGML_OP_MUL_MAT_ID;
+    const int64_t n = op->ne[routed ? 2 : 1];
+    if (op->op_params[GGML_MOE_PIPELINE_PARAM] != GGML_QWEN4_TILES || n < 1024 || n > 4096 ||
+            op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) ||
+            !ggml_is_contiguous_rows(op->src[0]) || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
+            op->src[0]->nb[1] != ggml_row_size(op->src[0]->type, op->src[0]->ne[0])) return 0;
+    const int64_t k = op->src[0]->ne[0], m = op->ne[0];
+    if (routed) {
+        if (op->src[0]->ne[2] != 256 || op->ne[1] != 8 || op->ne[3] != 1 ||
+                op->op_params[GGML_MOE_PHASE_PARAM] != GGML_MOE_PHASE_ALL ||
+                op->src[2]->type != GGML_TYPE_I32 || op->src[2]->ne[0] != 8 || !ggml_is_contiguous(op->src[2]) ||
+                op->src[0]->nb[2] > UINT32_MAX/256 ||
+                !((k == 2048 && m == 512 && op->src[1]->ne[1] == 1) ||
+                  (k == 512 && m == 2048 && op->src[1]->ne[1] == 8))) return 0;
+    } else if (!ggml_is_matrix(op) ||
+            !((k == 2048 && (m == 12288 || m == 8192)) || (k == 4096 && m == 2048) ||
+              (k == 8192 && m == 260 && op->src[0]->type == GGML_TYPE_Q8_0))) return 0;
+    switch (op->src[0]->type) {
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ4_XS: case GGML_TYPE_Q8_0: break;
+        default: return 0;
+    }
+    if (routed) return (int)m;
+    // Leave whole 64-column tiles on Metal. The final HC panel contains
+    // four valid columns after the two complete 32-column SME panels.
+    if (m == 260) return 96;
+    if (k == 4096) return 896;
+    return m == 12288 ? 5120 : 3328;
+}
+
+size_t ggml_metal_sme_scratch(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    int cols = sme_columns(op);
+    if (!cols || !sme_device(dev)) return 0;
+    int rows = (int)op->ne[1];
+    if (op->op == GGML_OP_MUL_MAT_ID) {
+        cols *= SME_EXPERTS;
+        rows = sme_tiles((int)op->ne[2])*32;
+    }
+    return sizeof(__fp16)*op->src[0]->ne[0]*(cols + GGML_PAD(rows, 32));
+}
+
+// Send full tiles from the busiest experts to SME. The existing compact
+// Metal kernel handles the tails and the other experts in the same pass.
+static int split_routes(const uint32_t * ids, int n, uint32_t * table, uint32_t * gpu, uint32_t * cpu, int * packed) {
+    int count[256] = {0}, take[256] = {0}, start[256], base[256];
+    for (int i = 0; i < 8*n; ++i) {
+        if (ids[i] >= 256) return -1;
+        ++count[ids[i]];
+    }
+    int used = 0;
+    *packed = 0;
+    for (int j = 0; j < SME_EXPERTS && used < sme_tiles(n); ++j) {
+        int best = -1;
+        for (int i = 0; i < 256; ++i) {
+            if (!take[i] && count[i] >= 32 && (best < 0 || count[i] > count[best])) best = i;
+        }
+        if (best < 0) break;
+        table[1 + j] = best;
+        *packed = j+1;
+        start[best] = used;
+        take[best] = MIN(count[best]/32, sme_tiles(n)-used)*32;
+        for (int t = 0; t < take[best]; t += 32) cpu[33*used++] = (32 << 8) | j;
+    }
+    int tiles = 0;
+    for (int i = 0; i < 256; ++i) {
+        base[i] = tiles;
+        for (int j = take[i]; j < count[i]; j += 32) gpu[33*tiles++] = (MIN(32, count[i]-j) << 9) | i;
+        count[i] = 0;
+    }
+    table[0] = tiles;
+    for (int i = 0; i < 8*n; ++i) {
+        const int e = ids[i], j = count[e]++;
+        if (j < take[e]) cpu[(start[e] + j/32)*33 + j%32 + 1] = i;
+        else gpu[(base[e] + (j-take[e])/32)*33 + j%32 + 1] = i;
+    }
+    return used;
+}
+
+// Each 32x32 tile keeps one FP32 accumulator per output. The widening
+// FP16 outer product groups pairs of terms and changes the rounding.
+__attribute__((target("sme"))) __arm_new("za") __arm_locally_streaming
+static void sme_rows(const __fp16 * x, const __fp16 * w, float * dst, int k, int cols, int rows, int stride, int part, const uint32_t * tiles) {
+    const svbool_t all = svptrue_b32();
+    const int height = cols < 128 ? 64 : 256;
+    const int panel = part/((cols+127)/128)*height;
+    const int column = part%((cols+127)/128)*128;
+    for (int j = column; j < MIN(cols, column + 128); j += 32) {
+        for (int i = panel; i < MIN(rows, panel + height); i += 32) {
+            const __fp16 * a = x + i*k;
+            const uint32_t * tile = tiles ? tiles + i/32*33 : NULL;
+            const int expert = tile ? (tile[0] & 255) : 0;
+            const __fp16 * b = w + (expert*cols + j)*k;
+            svzero_za();
+            for (int p = 0; p < k; ++p) {
+                const svfloat16_t xx = svld1_f16(svptrue_b16(), a + p*32);
+                const svfloat16_t ww = svld1_f16(svptrue_b16(), b + p*32);
+                const svfloat32_t x0 = svcvt_f32_f16_x(all, xx);
+                const svfloat32_t x1 = svcvtlt_f32_f16_x(all, xx);
+                const svfloat32_t w0 = svcvt_f32_f16_x(all, ww);
+                const svfloat32_t w1 = svcvtlt_f32_f16_x(all, ww);
+                svmopa_za32_f32_m(0, all, all, x0, w0);
+                svmopa_za32_f32_m(1, all, all, x0, w1);
+                svmopa_za32_f32_m(2, all, all, x1, w0);
+                svmopa_za32_f32_m(3, all, all, x1, w1);
+            }
+            for (int r = 0; r < MIN(16, rows-i); ++r) {
+                float * y = dst + (tile ? tile[1+r] : i+r)*stride + j;
+                if (cols == 96 && j == 64) {
+                    const svbool_t tail = svwhilelt_b32((uint32_t)0, (uint32_t)4);
+                    svst1_hor_za32(0, r, tail, y);
+                    if (i+r+16 < rows) svst1_hor_za32(2, r, tail, y+16*stride);
+                    continue;
+                }
+                svst1_hor_za32(0, r, all, y);
+                svst1_hor_za32(1, r, all, y + 16);
+                if (i+r+16 < rows) {
+                    float * z = dst + (tile ? tile[17+r] : i+r+16)*stride + j;
+                    svst1_hor_za32(2, r, all, z);
+                    svst1_hor_za32(3, r, all, z + 16);
+                }
+            }
+        }
+    }
+}
+
+static enum ggml_status compute_prefill(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    int start = 0;
+    if (ctx->has_error || ctx->capture_compute >= 0 || !sme_device(ctx->dev)) {
+        return compute_graph(ctx, gf);
+    }
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const struct ggml_tensor * t = gf->nodes[i];
+        const int cols = sme_columns(t);
+        if (!cols || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
+        const bool routed = t->op == GGML_OP_MUL_MAT_ID;
+        const int n = (int)t->ne[routed ? 2 : 1], stride = (int)t->ne[0], k = (int)t->src[0]->ne[0];
+        int rows = n, packed = 1, mapped = 0;
+        const int first = stride == 260 ? 192 : stride - cols;
+        struct ggml_metal_buffer_id out = ggml_metal_get_buffer_id(t);
+        id<MTLBuffer> buffer = out.metal;
+        if (!buffer || buffer.storageMode != MTLStorageModeShared) continue;
+        float * dst = (float *) ((uint8_t *)buffer.contents + out.offs) + first;
+        out.offs += ggml_nbytes(t);
+        struct ggml_metal_buffer_id table = out, routes = out, slots = {0};
+        if (routed) {
+            slots = ggml_metal_get_buffer_id(t->src[2]);
+            if (!slots.metal || [(id<MTLBuffer>)slots.metal storageMode] != MTLStorageModeShared) continue;
+            out.offs += ggml_metal_op_mul_mat_id_extra_tpe(t);
+            // Both tile lists fit in the existing ID scratch (256 words per token).
+            routes.offs = out.offs + ((n*8 + 31)/32 + 256)*33*sizeof(uint32_t);
+            out.offs += ggml_metal_op_mul_mat_id_extra_ids(t);
+            GGML_ASSERT(routes.offs + sme_tiles(n)*33*sizeof(uint32_t) <= out.offs);
+        }
+        if (out.offs + ggml_metal_sme_scratch(ctx->dev, t) > buffer.length) continue;
+        @autoreleasepool {
+            char name[80];
+            snprintf(name, sizeof(name), "kernel_qwen4_panels_%s", ggml_type_name(t->src[0]->type));
+            struct ggml_metal_pipeline_with_params pack = ggml_metal_library_get_pipeline(ctx->lib, name);
+            if (!pack.pipeline) pack = ggml_metal_library_compile_pipeline(ctx->lib, name, name, NULL);
+            if (!pack.pipeline) continue;
+            if (start < i) {
+                struct ggml_cgraph head = ggml_graph_view(gf, start, i);
+                enum ggml_status status = compute_graph(ctx, &head);
+                ctx->gf = gf;
+                if (status != GGML_STATUS_SUCCESS) return status;
+            }
+            uint32_t * map = (uint32_t *) ((uint8_t *)buffer.contents + table.offs);
+            uint32_t * tiles = NULL;
+            if (routed) {
+                ggml_metal_synchronize(ctx);
+                if (ctx->has_error) return GGML_STATUS_FAILED;
+                const uint32_t * ids = (const uint32_t *) ((uint8_t *)[(id<MTLBuffer>)slots.metal contents] + slots.offs);
+                tiles = (uint32_t *) ((uint8_t *)buffer.contents + routes.offs);
+                rows = split_routes(ids, n, map, map+256, tiles, &packed)*32;
+                if (rows <= 0 || !map[0]) {
+                    GGML_LOG_ERROR("%s: invalid expert tile list for %s\n", __func__, t->name);
+                    return GGML_STATUS_FAILED;
+                }
+                mapped = (int) map[0];
+            }
+            id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+            id<MTLCommandBuffer> prep = [queue commandBuffer];
+            if (routed) {
+                uint64_t value = 0;
+                void * ticket = les_io_lookup(t->src[0]->data, &value);
+                if (ticket) les_io_encode_wait(ticket, value, prep);
+            }
+            ggml_metal_encoder_t enc = ggml_metal_encoder_init(prep, false);
+            struct ggml_metal_buffer_id w = ggml_metal_get_buffer_id(t->src[0]);
+            w.offs += first*t->src[0]->nb[1];
+            uint32_t dims[] = { k, rows, cols*packed, (uint32_t)t->src[0]->nb[1] };
+            uint32_t moe[] = { routed ? cols : 0, (uint32_t)t->src[0]->nb[2], (uint32_t)t->src[1]->ne[1], stride - first };
+            ggml_metal_encoder_set_pipeline(enc, pack);
+            ggml_metal_encoder_set_bytes(enc, dims, sizeof(dims), 0);
+            ggml_metal_encoder_set_buffer(enc, w, 1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(t->src[1]), 2);
+            ggml_metal_encoder_set_buffer(enc, out, 3);
+            ggml_metal_encoder_set_bytes(enc, moe, sizeof(moe), 4);
+            ggml_metal_encoder_set_buffer(enc, table, 5);
+            ggml_metal_encoder_set_buffer(enc, routes, 6);
+            ggml_metal_encoder_dispatch_threadgroups(enc, k/64, (rows + cols*packed + 31)/32, 1, 128, 1, 1);
+            ggml_metal_encoder_end_encoding(enc);
+            ggml_metal_encoder_free(enc);
+            [prep commit];
+
+            id<MTLCommandBuffer> mm = [queue commandBuffer];
+            ggml_metal_op_t op = ggml_metal_op_init(ctx->dev, mm, gf, i, i+1, false, false, false, 0, 0);
+            if (routed) ggml_metal_op_mul_mat_id(op, 0, mapped);
+            else ggml_metal_op_mul_mat(op, 0, stride-first);
+            ggml_metal_op_free(op);
+            [mm commit];
+            [prep waitUntilCompleted];
+            ggml_metal_synchronize(ctx);
+            if (ctx->has_error || prep.status != MTLCommandBufferStatusCompleted) {
+                [mm waitUntilCompleted];
+                GGML_LOG_ERROR("%s: panel preparation failed for %s\n", __func__, t->name);
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+            const __fp16 * panels = (const __fp16 *) ((uint8_t *)buffer.contents + out.offs);
+            const int jobs = cols < 128 ? (rows+63)/64 : (cols/128)*((rows+255)/256);
+            __block atomic_int next = 0;
+            dispatch_apply(5, DISPATCH_APPLY_AUTO, ^(size_t worker) {
+                GGML_UNUSED(worker);
+                for (;;) {
+                    const int part = atomic_fetch_add_explicit(&next, 1, memory_order_relaxed);
+                    if (part >= jobs) break;
+                    sme_rows(panels + packed*cols*k, panels, dst, k, cols, rows, stride, part, tiles);
+                }
+            });
+            [mm waitUntilCompleted];
+            if (mm.status != MTLCommandBufferStatusCompleted) {
+                GGML_LOG_ERROR("%s: Metal projection failed for %s\n", __func__, t->name);
+                ctx->has_error = true;
+                return GGML_STATUS_FAILED;
+            }
+            start = i+1;
+        }
+    }
+    if (start == 0) return compute_graph(ctx, gf);
+    if (start == gf->n_nodes) return GGML_STATUS_SUCCESS;
+    struct ggml_cgraph tail = ggml_graph_view(gf, start, gf->n_nodes);
+    enum ggml_status status = compute_graph(ctx, &tail);
+    ctx->gf = gf;
+    return status;
+}
+#else
+size_t ggml_metal_sme_scratch(ggml_metal_device_t dev, const struct ggml_tensor * op) {
+    GGML_UNUSED(dev);
+    GGML_UNUSED(op);
+    return 0;
+}
+static enum ggml_status compute_prefill(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    return compute_graph(ctx, gf);
+}
+#endif
+
+enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
+    if (!ctx->has_error) {
+        const int map = next_decode_map(gf, 0);
+        if (map < gf->n_nodes) {
+            ggml_metal_device_rsets_keep_alive(ctx->dev);
+            return decode_layers(ctx, gf, map);
+        }
+    }
+    return compute_prefill(ctx, gf);
+}
+
 void ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     // The CPU writes these IDs before the preceding command buffer retires.
     // Keep them out of GPU scratch for the entire graph, even without reordering.
@@ -1176,7 +1475,7 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             idx_end,
             ctx->use_fusion,
             ctx->use_concurrency,
-            ctx->capture_compute,
+            ctx->capture_started,
             ctx->debug_graph,
             ctx->debug_fusion);
 

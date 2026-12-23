@@ -61,6 +61,9 @@ def measure(args, router, payload):
 def benchmark(args):
     payload = json.loads((PAYLOADS / f'{args.prompt}.json').read_text(encoding='utf-8'))
     payload['model'] = args.model
+    if args.prompt_copies > 1:
+        message = payload['messages'][0]
+        message['content'] = '\n\n'.join([message['content']] * args.prompt_copies)
     if args.checkpoints:
         payload['cache_prompt'] = True
     if args.max_tokens is not None:
@@ -86,6 +89,7 @@ def main():
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--model', default='qwen4-35b-a3b-rco-gsq-iq3-xxs')
     parser.add_argument('--prompt', choices=('short', 'long'), default='long')
+    parser.add_argument('--prompt-copies', type=int, default=1, help='Repeat the text within one user message to exercise longer contexts')
     parser.add_argument('--max-tokens', type=int, help='Require this many generated tokens')
     parser.add_argument('--runs', type=int, help='Measure N runs after one warmup on the same worker')
     parser.add_argument('--checkpoints', action='store_true', help='Enable cache_prompt on a single fresh request')
@@ -95,6 +99,8 @@ def main():
         parser.error('--runs requires a positive count and uncached prompts')
     if args.max_tokens is not None and args.max_tokens < 1:
         parser.error('--max-tokens must be positive')
+    if args.prompt_copies < 1:
+        parser.error('--prompt-copies must be positive')
     if sys.platform != 'darwin' or not 1 <= args.port <= 65535:
         parser.error('Requires macOS and a port in 1..65535')
     try:

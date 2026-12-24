@@ -1185,6 +1185,20 @@ static void test_json_schema() {
     );
 
     test_schema(
+        "OpenCode session ID prefix",
+        R"({"type":"string","pattern":"^ses"})",
+        { R"("ses")", R"("ses_abc123")", R"("ses\"quoted")" },
+        { R"("se")", R"("other_ses")", R"("ses"extra")", R"("ses\q")" }
+    );
+
+    test_schema(
+        "anchored pattern still requires an exact match",
+        R"({"type":"string","pattern":"^ses$"})",
+        { R"("ses")" },
+        { R"("ses_abc123")" }
+    );
+
+    test_schema(
         "pattern with escapes",
         // Schema
         R"""({

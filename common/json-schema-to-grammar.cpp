@@ -346,8 +346,15 @@ private:
     }
 
     std::string _visit_pattern(const std::string & pattern, const std::string & name) {
-        if (!(pattern.front() == '^' && pattern.back() == '$')) {
-            _errors.push_back("Pattern must start with '^' and end with '$'");
+        // A literal prefix constrains the start only. Keep the suffix inside the JSON string.
+        if (!pattern.empty() && pattern.front() == '^' && pattern.find_first_of(R"(\.^$|()[]{}*+?)", 1) == std::string::npos) {
+            std::string prefix = json(pattern.substr(1)).dump();
+            prefix.pop_back(); // omit the closing quote
+            const auto char_rule = _add_primitive("char", PRIMITIVE_RULES.at("char"));
+            return _add_rule(name, format_literal(prefix) + " " + char_rule + "* \"\\\"\" space");
+        }
+        if (pattern.empty() || pattern.front() != '^' || pattern.back() != '$') {
+            _errors.push_back("Pattern must start with '^' and end with '$' unless it is a literal prefix");
             return "";
         }
         std::string sub_pattern = pattern.substr(1, pattern.length() - 2);

@@ -1110,8 +1110,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
         cur->ne[1] >= 2048 && cur->ne[1] <= 8192 && w->ne[1] >= 1536 && w->ne[1] <= 12288 &&
         w->ne[0] >= 1536 && w->ne[0] <= 12288 && w->ne[0]*w->ne[1] <= 12288*3072) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_PROJECT;
-    } else if (arch == LLM_ARCH_QWEN4EXP && moe_slots && hparams.n_embd == 2048 &&
-            hparams.n_expert == 256 && hparams.n_expert_used == 8 && cur->ne[1] >= 1024 && !moe_decode_phase) {
+    } else if (moe_slots && cur->ne[1] >= 1024 && !moe_decode_phase &&
+            ((arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8) ||
+             (arch == LLM_ARCH_NEMOCHONK && hparams.n_embd == 3072 && hparams.n_expert == 512 && hparams.n_expert_used == 10))) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
     }
 
@@ -1293,6 +1294,18 @@ static ggml_tensor * build_relu_clamp(ggml_context * ctx, ggml_tensor * x, float
     return ggml_relu(ctx, x);
 }
 
+static ggml_tensor * nemo_relu_sqr(ggml_context * ctx0, ggml_tensor * cur) {
+    cur = ggml_custom_inplace(ctx0, cur, nullptr, 0, [](ggml_tensor * dst, int, int, void *) {
+        auto * data = (float *) dst->data;
+        for (int64_t i = 0, n = ggml_nelements(dst); i < n; ++i) {
+            const float y = std::max(0.0f, 16.0f*std::tanh(data[i]/16.0f));
+            data[i] = y*y;
+        }
+    }, 1, nullptr);
+    cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_RELU_SQR;
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_ffn(
          ggml_tensor * cur,
          ggml_tensor * up,
@@ -1403,6 +1416,13 @@ ggml_tensor * llm_graph_context::build_ffn(
             } break;
         case LLM_FFN_RELU_SQR:
             {
+                if (arch == LLM_ARCH_NEMOCHONK && moe_slots && hparams.relu_clamp == 16.0f &&
+                    cur->op == GGML_OP_MUL_MAT && cur->type == GGML_TYPE_F32 &&
+                    cur->ne[0] % 256 == 0 && ggml_is_contiguous(cur)) {
+                    cur = nemo_relu_sqr(ctx0, cur);
+                    cb(cur, "ffn_sqr(relu)", il);
+                    break;
+                }
                 cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                 cb(cur, "ffn_relu", il);
 
@@ -1664,8 +1684,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     //call early so that topk-moe can be used
-    const bool late_weights = arch == LLM_ARCH_QWEN4EXP && moe_slots && moe_decode_phase &&
-        n_tokens <= 3 && n_embd == 2048 && n_expert == 256 && n_expert_used == 8 && les_parallel_ffn;
+    const bool nano = arch == LLM_ARCH_NEMOCHONK && n_embd == 768 && n_expert == 512 && n_expert_used == 10;
+    const bool late_weights = moe_slots && moe_decode_phase && les_parallel_ffn &&
+        ((arch == LLM_ARCH_QWEN4EXP && n_tokens <= 3 && n_embd == 2048 && n_expert == 256 && n_expert_used == 8) ||
+         (nano && n_tokens == 1));
     if (!late_weights) ggml_build_forward_expand(gf, weights);
 
     ggml_tensor * selected_experts_mm = selected_experts;
@@ -1722,9 +1744,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return std::make_pair(gate, up);
     };
 
-    auto reduce_qwen4 = [&](ggml_tensor * experts, ggml_tensor * late = nullptr) -> ggml_tensor * {
-        if (weight_before_ffn || arch != LLM_ARCH_QWEN4EXP || !moe_slots ||
-                n_embd != 2048 || n_expert != 256 || n_expert_used != 8 || hparams.n_expert_used != 8 ||
+    auto reduce_experts = [&](ggml_tensor * experts, ggml_tensor * late = nullptr) -> ggml_tensor * {
+        if (weight_before_ffn || !moe_slots || n_expert_used != hparams.n_expert_used ||
+                (!nano && !(arch == LLM_ARCH_QWEN4EXP && n_embd == 2048 && n_expert == 256 && n_expert_used == 8)) ||
                 experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights)) {
             return nullptr;
@@ -1734,15 +1756,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 [](ggml_tensor * dst, int, int, void *) {
                     const auto * x = (const float *) dst->src[0]->data;
                     const auto * w = (const float *) dst->src[1]->data;
+                    const int width = dst->ne[0], count = dst->src[0]->ne[1];
                     for (int64_t t = 0; t < dst->ne[1]; ++t) {
-                        for (int j = 0; j < 2048; ++j) {
+                        for (int j = 0; j < width; ++j) {
                             float sum = 0;
-                            for (int c = 0; c < 8; ++c) {
-                                const int64_t i = (t*8 + c)*2048 + j;
+                            for (int c = 0; c < count; ++c) {
+                                const int64_t i = (t*count + c)*width + j;
                                 const float value = dst->src[2] ? x[i] + ((const float *) dst->src[2]->data)[i] : x[i];
-                                sum += value * w[t*8 + c];
+                                sum += value * w[t*count + c];
                             }
-                            ((float *) dst->data)[t*2048 + j] = sum;
+                            ((float *) dst->data)[t*width + j] = sum;
                         }
                     }
                 }, 1, nullptr);
@@ -1792,7 +1815,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 auto * up = matmul(up_exps, cur);
                 cb(up, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_up" : "ffn_moe_late_up", il);
                 if (split_relu_sqr) {
-                    hidden = ggml_sqr(ctx0, build_relu_clamp(ctx0, up, hparams.relu_clamp));
+                    hidden = hparams.relu_clamp == 16.0f && up->ne[0] == 4096 && up->type == GGML_TYPE_F32 &&
+                             ggml_is_contiguous(up) ? nemo_relu_sqr(ctx0, up) :
+                             ggml_sqr(ctx0, build_relu_clamp(ctx0, up, hparams.relu_clamp));
                 } else {
                     auto * gate = matmul(gate_exps, cur);
                     cb(gate, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_gate" : "ffn_moe_late_gate", il);
@@ -1807,13 +1832,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * resident = phase(GGML_MOE_PHASE_RESIDENT);
         ggml_tensor * missing = phase(GGML_MOE_PHASE_MISSING);
         if (late_weights && n_tokens == 1 && !scale_down) {
-            if (auto * out = reduce_qwen4(resident, missing)) return out;
+            if (auto * out = reduce_experts(resident, missing)) return out;
         }
         ggml_tensor * experts = ggml_add(ctx0, resident, missing);
         if (scale_down) {
             experts = ggml_mul(ctx0, experts, scale_down);
         }
-        if (auto * out = reduce_qwen4(experts)) {
+        if (auto * out = reduce_experts(experts)) {
             return out;
         }
         experts = ggml_mul(ctx0, experts, weights);
@@ -1973,14 +1998,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 if (arch == LLM_ARCH_NEMOCHONK && moe_slots && n_tokens >= 64 && hparams.relu_clamp == 16.0f &&
                         cur->type == GGML_TYPE_F32 && cur->ne[0] == 4096 && ggml_is_contiguous(cur)) {
                     // This is the last use of the routed up projection. Reuse its large temporary.
-                    cur = ggml_custom_inplace(ctx0, cur, nullptr, 0, [](ggml_tensor * dst, int, int, void *) {
-                        auto * data = (float *) dst->data;
-                        for (int64_t i = 0, n = ggml_nelements(dst); i < n; ++i) {
-                            const float y = std::max(0.0f, 16.0f*std::tanh(data[i]/16.0f));
-                            data[i] = y*y;
-                        }
-                    }, 1, nullptr);
-                    cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_RELU_SQR;
+                    cur = nemo_relu_sqr(ctx0, cur);
                 } else {
                     cur = build_relu_clamp(ctx0, cur, hparams.relu_clamp);
                     cur = ggml_sqr(ctx0, cur);
@@ -2005,7 +2023,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_down_scaled", il);
     }
 
-    if (auto * out = reduce_qwen4(experts)) {
+    if (auto * out = reduce_experts(experts)) {
         return out;
     }
 

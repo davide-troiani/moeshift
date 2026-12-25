@@ -1795,6 +1795,23 @@ install_timing start_demand(
             if (window_mode && count == 1 && state.copy_resident(dst[0].iov_base, offset, stride)) {
                 io_bytes_all.fetch_add(stride, std::memory_order_relaxed);
                 io_calls_all.fetch_add(1, std::memory_order_relaxed);
+            } else if (window_mode && state.source && count == 1 && model.arch == LLM_ARCH_NEMOCHONK) {
+                const int fd = fd_for(path);
+                struct radvisory hint = { (off_t)offset, (int)stride };
+                fcntl(fd, F_RDADVISE, &hint);
+                const size_t parts = 4;
+                auto part = [&](size_t i) {
+                    const size_t begin = i*stride/parts;
+                    struct iovec block = { (uint8_t *)dst[0].iov_base + begin, (i+1)*stride/parts - begin };
+                    try {
+                        readv_span(fd, offset + begin, &block, 1);
+                    } catch (const std::exception & e) {
+                        GGML_ABORT("demand expert read failed: %s", e.what());
+                    }
+                };
+                dispatch_apply_f(parts, DISPATCH_APPLY_AUTO, &part, [](void * ctx, size_t i) {
+                    (*static_cast<decltype(part) *>(ctx))(i);
+                });
             } else
 #endif
             {
@@ -2010,8 +2027,18 @@ install_timing start_demand(
             if (!st.pack_ok || !st.dec_pack_ok || st.pack_stride != st.dec_pack_stride ||
                 st.pack_stride % 16 || st.window_width < int(model.hparams.n_expert_used)) return;
             if (nemo) {
-                if (n_expert != 512 || st.pack_stride != 3342336 || st.bindings.size() != 2 ||
-                    st.bindings[0].tensor->type != GGML_TYPE_MXFP4 || st.bindings[1].tensor->type != GGML_TYPE_MXFP4) return;
+                if (n_expert != 512 || st.bindings.size() != 2) return;
+                const auto & up = st.bindings[0];
+                const auto & down = st.bindings[1];
+                if (up.tensor->ne[0] != 768 || up.tensor->ne[1] != 4096 ||
+                    down.tensor->ne[0] != 4096 || down.tensor->ne[1] != 768 ||
+                    down.entry->offset != up.entry->offset + up.entry->bytes_per_expert ||
+                    st.pack_stride != up.entry->bytes_per_expert + down.entry->bytes_per_expert) return;
+                for (const auto & b : st.bindings) {
+                    const auto type = b.tensor->type;
+                    if (type != GGML_TYPE_MXFP4 && type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS &&
+                        type != GGML_TYPE_IQ2_S && type != GGML_TYPE_IQ2_XXS) return;
+                }
             } else if (st.pack_stride > 2*1024*1024 || int(&st - layers.data()) != n) return;
             for (const auto & b : st.bindings) iq3 |= b.tensor->type == GGML_TYPE_IQ3_XXS;
             ++n;
@@ -2044,9 +2071,10 @@ install_timing start_demand(
             const int fd = fd_for(st.dec_pack_path);
             const size_t size = st.dec_pack_base + n_expert*st.dec_pack_stride;
             struct stat info;
-            if (model.arch == LLM_ARCH_QWEN4EXP && fstat(fd, &info) == 0 && info.st_size >= (off_t) size) {
+            if ((model.arch == LLM_ARCH_QWEN4EXP || (nemo && iq3)) && fstat(fd, &info) == 0 && info.st_size >= (off_t) size) {
                 void * mapping = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
                 if (mapping != MAP_FAILED) {
+                    if (nemo) fcntl(fd, F_RDAHEAD, 0);
                     st.source = (uint8_t *) mapping;
                     st.source_size = size;
                 }
@@ -2157,7 +2185,7 @@ install_timing start_demand(
                 struct iovec span = { layers[layer].prompt_pack ? layers[layer].prompt_pack : prefill_data, bytes };
 #if defined(__APPLE__) && defined(GGML_USE_METAL)
                 if (layers[layer].prompt_pack) {
-                    const size_t parts = 2;
+                    const size_t parts = model.arch == LLM_ARCH_NEMOCHONK && layers[layer].pack_stride < 3342336 ? 4 : 2;
                     const size_t chunk = bytes / parts;
                     std::mutex err;
                     auto read = [&](size_t i) {
@@ -2956,6 +2984,14 @@ void llama_moe_slot_runtime::ensure_unparked() {
     pimpl->ensure_unparked();
 }
 
+void llama_moe_slot_runtime::start_prefill(int n_tokens) {
+    if (pimpl->model.arch != LLM_ARCH_NEMOCHONK || !pimpl->prompt_bytes ||
+        !pimpl->prefill_pipeline_enabled(n_tokens)) return;
+    pimpl->stop_prefill_read();
+    pimpl->resize_prompt(true);
+    pimpl->start_prefill_read(pimpl->first_moe_layer);
+}
+
 void llama_moe_slot_runtime::prewarm_experts() {
     pimpl->prewarm_experts();
 }
@@ -3140,7 +3176,8 @@ void llama_moe_slot_runtime::process(
         }
         requested[experts[i]] = 1;
     }
-    if (state.prompt_pack && !window_mode && (layer == pimpl->first_moe_layer || (layer == pimpl->last_moe_layer && !pipelined_prefill))) {
+    if (state.prompt_pack && !window_mode && ((layer == pimpl->first_moe_layer && pimpl->prefill_layer != layer) ||
+        (layer == pimpl->last_moe_layer && !pipelined_prefill))) {
         // At both boundaries the previous use of the bank is complete.
         pimpl->stop_prefill_read();
         pimpl->resize_prompt(layer == pimpl->first_moe_layer);

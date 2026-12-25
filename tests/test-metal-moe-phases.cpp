@@ -360,19 +360,23 @@ static void test_nemo_prefill(ggml_backend_t backend) {
     auto * weights = input(4, nt);
     auto * heads = ggml_cont(ctx, ggml_permute(ctx, scores, 2, 1, 0, 3));
     auto * ref = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_relu(ctx, heads), weights));
-    ggml_tensor * parts[] = {scores, weights};
-    auto * index = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, nt, 1, 1, parts, 2, nullptr, 1, nullptr);
+    auto * visible = input(256, nt, 1, GGML_TYPE_F16);
+    ggml_tensor * parts[] = {scores, weights, visible};
+    auto * index = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, nt, 1, 1, parts, 3, nullptr, 1, nullptr);
     index->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_INDEX4;
-    compare(ggml_cont(ctx, ggml_permute(ctx, ref, 2, 1, 0, 3)), index, "Nemo indexer");
+    compare(ggml_add(ctx, ggml_cont(ctx, ggml_permute(ctx, ref, 2, 1, 0, 3)), ggml_cast(ctx, visible, GGML_TYPE_F32)),
+            index, "Nemo indexer");
 
     auto * streams = input(3, 3072);
-    auto * mix = input(3, 3, 1, GGML_TYPE_F16);
     auto * write = input(1, 3);
     auto * update = input(1, 3072);
-    ggml_tensor * hc[] = {streams, mix, write, update};
-    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, 3, 3072, 1, 1, hc, 4, nullptr, 1, nullptr);
-    out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_WRITE;
-    compare(ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, write, update)), out, "Nemo stream write");
+    for (auto type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        auto * mix = input(3, 3, 1, type);
+        ggml_tensor * hc[] = {streams, mix, write, update};
+        auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, 3, 3072, 1, 1, hc, 4, nullptr, 1, nullptr);
+        out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_WRITE;
+        compare(ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, write, update)), out, "Nemo stream write");
+    }
     auto * read = input(3, 1);
     auto * sum = ggml_mul_mat(ctx, read, streams);
     sum->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_HC;
@@ -400,14 +404,16 @@ static void test_nemo_prefill(ggml_backend_t backend) {
     auto * gate = input(1, 24, steps);
     auto * initial = input(size, 1);
     auto * plain = ggml_gated_delta_net(ctx, query, key, value, gate, beta, initial);
-    auto * gdp = ggml_gated_delta_net(ctx, query, key, value, gate, beta, initial);
+    auto * cache = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, size);
+    auto * q_last = ggml_cont(ctx, ggml_view_3d(ctx, query, 128, 24, nt, query->nb[1], 3*query->nb[2], 2*query->nb[2]));
+    auto * g_first = ggml_cont(ctx, ggml_view_2d(ctx, gate, 24, nt, 3*gate->nb[2], 0));
+    auto * v_narrow = ggml_cont(ctx, ggml_view_4d(ctx, value, 64, 24, 3, nt, value->nb[1], value->nb[2], 3*value->nb[2], 0));
+    ggml_tensor * gdp_inputs[] = {q_last, key, v_narrow, g_first, beta, initial, cache};
+    auto * gdp = ggml_custom_4d(ctx, GGML_TYPE_F32, 64*24, nt, 1, 1, gdp_inputs, 7, nullptr, 1, nullptr);
     gdp->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_GDP;
-    auto last = [&](ggml_tensor * z) {
-        return ggml_cont(ctx, ggml_view_3d(ctx, z, 64, 24, nt, 128*sizeof(float), 3*z->nb[1], 2*z->nb[1]));
-    };
-    compare(last(plain), last(gdp), "Nemo GDP values");
-    compare(ggml_view_1d(ctx, plain, size, steps*plain->nb[1]),
-            ggml_view_1d(ctx, gdp, size, steps*gdp->nb[1]), "Nemo GDP state");
+    compare(ggml_cont(ctx, ggml_view_3d(ctx, plain, 64, 24, nt, 128*sizeof(float), 3*plain->nb[1], 2*plain->nb[1])),
+            gdp, "Nemo GDP values");
+    compare(ggml_view_1d(ctx, plain, size, steps*plain->nb[1]), cache, "Nemo GDP state");
 
     auto * a = input(1536, 1536, 1, GGML_TYPE_Q8_0);
     auto * b = input(1536, 2049);
@@ -510,6 +516,9 @@ int main() {
         test_qwen4_projection(backend, type, 2048, 12288);
         test_qwen4_projection(backend, type, 4096, 2048);
     }
+    for (auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS}) {
+        test_qwen4_projection(backend, type, 3072, 9216);
+    }
     test_decode_router<256, 8>(backend);
     test_decode_router<512, 10>(backend);
     test_nemo_prefill(backend);
@@ -524,7 +533,9 @@ int main() {
         test_expert_projection(backend, type, 2048, 512);
         test_expert_projection(backend, type, 512, 2048);
     }
-    test_expert_projection(backend, GGML_TYPE_MXFP4, 768, 4096);
-    test_expert_projection(backend, GGML_TYPE_MXFP4, 4096, 768);
+    for (auto type : {GGML_TYPE_MXFP4, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS}) {
+        test_expert_projection(backend, type, 768, 4096);
+        test_expert_projection(backend, type, 4096, 768);
+    }
     ggml_backend_free(backend);
 }

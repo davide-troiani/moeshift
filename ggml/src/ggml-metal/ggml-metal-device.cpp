@@ -933,10 +933,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     };
 
     GGML_ASSERT(ne12 <= INT16_MAX && ne13 <= INT16_MAX);
+    if (qwen4 && ne11 == 1 && tsrc1 == GGML_TYPE_F32 && ne00 == 3072 && ne01 % 4 == 0 &&
+            (tsrc0 == GGML_TYPE_IQ3_S || tsrc0 == GGML_TYPE_IQ3_XXS)) {
+        suffix = "_nemo";
+        nsg = 1;
+        smem = 0;
+    }
     // Share activation loads across four rows of Qwen4 attention projections.
     if (qwen4 && ne11 == 1 && tsrc1 == GGML_TYPE_F32 &&
             (tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_IQ4_XS) &&
-            ((ne00 == 2048 && (ne01 == 12288 || ne01 == 8192)) || (ne00 == 4096 && ne01 == 2048))) {
+            ((ne00 == 2048 && (ne01 == 12288 || ne01 == 8192)) || (ne00 == 4096 && ne01 == 2048) ||
+             (tsrc0 == GGML_TYPE_IQ4_XS && (ne00 == 3072 || ne01 == 3072) && ne01 % 8 == 0))) {
         nr0 = 4;
         suffix = "_qwen4";
     }
@@ -1195,11 +1202,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             op->src[2]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_MOE_PIPELINE &&
             ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->device_id == GGML_METAL_DEVICE_M4_PRO &&
             ((op->src[0]->ne[0] == 2048 && op->src[0]->ne[1] == 512) ||
-             (op->src[0]->ne[0] == 512 && op->src[0]->ne[1] == 2048))) {
+             (op->src[0]->ne[0] == 512 && op->src[0]->ne[1] == 2048) ||
+             (op->src[0]->ne[0] == 768 && op->src[0]->ne[1] == 4096) ||
+             (op->src[0]->ne[0] == 4096 && op->src[0]->ne[1] == 768))) {
         const bool halves = tsrc0 == GGML_TYPE_IQ3_S && op->src[0]->ne[0] == 512;
         nr0 = halves ? 16 : 8;
         if (tsrc0 == GGML_TYPE_IQ3_S && !halves) nsg = 1;
         suffix = halves ? "_down8" : "_wide";
+        if (tsrc0 == GGML_TYPE_IQ3_XXS && (op->src[0]->ne[0] == 768 || op->src[0]->ne[0] == 4096)) {
+            suffix = "_nemo";
+            nr0 = 4;
+            nsg = 1;
+            smem = 0;
+        }
     }
 
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);

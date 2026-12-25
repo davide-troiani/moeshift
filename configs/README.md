@@ -47,9 +47,10 @@ below to configure a model outside the wizard.
 
 ## Mistral 5 Nano Preview
 
-Use [nemochonk.json](nemochonk.json) for the two-shard MXFP4_MOE model.
-Keep both shards together and set `model` to the first one. Set `moe-experts`
-to the directory extracted from those shards using the manual steps below.
+Use [nemochonk.json](nemochonk.json) for MXFP4_MOE or GSQ-RCO IQ3_S.
+Set `model` to the single IQ3_S file or the first MXFP4_MOE shard, keeping
+both shards together. Set `moe-experts` to the directory extracted from
+that GGUF using the manual steps below.
 NemoChonk needs no n-gram file. The 28 routed layers select 10 of 512
 experts per token. Keep the prefill bank at 512 so any selection fits.
 The example uses an 8,192-token context, F16 KV cache and a 6,144-token

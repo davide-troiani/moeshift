@@ -199,20 +199,20 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
     };
     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
-        if (moe_slots && loras->empty() && n_tokens >= 64 && n_stream == 3 && n_embd == 3072 &&
-            mix->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 &&
+        if (moe_slots && loras->empty() && (n_tokens >= 64 || moe_decode_phase) && n_stream == 3 && n_embd == 3072 &&
+            (mix->type == GGML_TYPE_F16 || mix->type == GGML_TYPE_F32) && weights->type == GGML_TYPE_F32 && update->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(streams) && ggml_is_contiguous(mix) && ggml_is_contiguous(weights) && ggml_is_contiguous(update)) {
             ggml_tensor * inputs[] = {streams, mix, weights, update};
             streams = ggml_custom_4d(ctx0, GGML_TYPE_F32, 3, n_embd*n_tokens, 1, 1, inputs, 4,
                     [](ggml_tensor * dst, int, int, void *) {
                         const auto * a = (const float *) dst->src[0]->data;
-                        const auto * m = (const ggml_fp16_t *) dst->src[1]->data;
+                        const auto * m = dst->src[1];
                         const auto * w = (const float *) dst->src[2]->data;
                         const auto * u = (const float *) dst->src[3]->data;
                         for (int64_t i = 0; i < dst->ne[1]; ++i) {
                             for (int j = 0; j < 3; ++j) {
                                 float y = 0;
-                                for (int k = 0; k < 3; ++k) y += a[i*3+k]*ggml_fp16_to_fp32(m[j*3+k]);
+                                for (int k = 0; k < 3; ++k) y += a[i*3+k]*ggml_get_f32_1d(m, j*3+k);
                                 ((float *) dst->data)[i*3+j] = y + w[j]*u[i];
                             }
                         }
@@ -327,19 +327,23 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
 
     auto * mask = attn->get_kq_mask();
     auto * scores = ggml_mul_mat(ctx0, ggml_permute(ctx0, keys, 0, 2, 1, 3), ggml_permute(ctx0, q, 0, 2, 1, 3));
-    if (moe_slots && heads == 4 && streams == 1 && tokens >= 64 && scores->ne[0] % 256 == 0 &&
-        ggml_is_contiguous(scores) && ggml_is_contiguous(weights)) {
-        // Consume the four score planes directly, avoiding two transposes of the attention matrix.
-        ggml_tensor * inputs[] = {scores, weights};
-        scores = ggml_custom_4d(ctx0, GGML_TYPE_F32, scores->ne[0], tokens, 1, 1, inputs, 2,
+    const bool fused = moe_slots && heads == 4 && streams == 1 && tokens >= 64 && scores->ne[0] % 256 == 0 &&
+        ggml_is_contiguous(scores) && ggml_is_contiguous(weights) && mask->type == GGML_TYPE_F16 &&
+        ggml_is_contiguous(mask) && mask->ne[0] == scores->ne[0] && ggml_nrows(mask) == tokens;
+    if (fused) {
+        // Consume the four score planes and the mask directly, avoiding two transposes
+        // of the attention matrix and an F32 copy of the mask.
+        ggml_tensor * inputs[] = {scores, weights, mask};
+        scores = ggml_custom_4d(ctx0, GGML_TYPE_F32, scores->ne[0], tokens, 1, 1, inputs, 3,
                 [](ggml_tensor * dst, int, int, void *) {
                     const auto * a = (const float *) dst->src[0]->data;
                     const auto * w = (const float *) dst->src[1]->data;
+                    const auto * m = (const ggml_fp16_t *) dst->src[2]->data;
                     const int64_t n = ggml_nelements(dst);
                     for (int64_t i = 0; i < n; ++i) {
                         float sum = 0;
                         for (int h = 0; h < 4; ++h) sum += std::max(0.0f, a[i + n*h])*w[4*(i/dst->ne[0]) + h];
-                        ((float *) dst->data)[i] = sum;
+                        ((float *) dst->data)[i] = sum + ggml_fp16_to_fp32(m[i]);
                     }
                 }, 1, nullptr);
         scores->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_INDEX4;
@@ -347,14 +351,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_m
         scores = ggml_cont(ctx0, ggml_permute(ctx0, scores, 2, 1, 0, 3));
         scores = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_relu(ctx0, scores), weights));
         scores = ggml_cont(ctx0, ggml_permute(ctx0, scores, 2, 1, 0, 3));
+        scores = ggml_add(ctx0, scores, mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
     }
-    scores = ggml_add(ctx0, scores, mask->type == GGML_TYPE_F32 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F32));
     cb(scores, "indexer_score", il);
     auto * top = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
     if (moe_slots && tokens >= 64) top->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_QSA4;
-    auto * indices = ggml_cont(ctx0, top);
-    cb(indices, "indexer_top_k", il);
-    return build_top_k_mask(mask, indices);
+    cb(top, "indexer_top_k", il);
+    return build_top_k_mask(mask, top);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {
@@ -373,7 +376,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     auto * v_proj = build_lora_mm(l.wv, x);
     auto * history = inp->mctx->get_r_l(il);
     ggml_tensor * mixed;
-    if (moe_slots && s == 1 && t >= 64 && channels == 16896 && cparams.n_rs_seq == 0 &&
+    if (moe_slots && s == 1 && (t >= 64 || (t == 1 && moe_decode_phase)) && channels == 16896 && cparams.n_rs_seq == 0 &&
         inp->mctx->get_head() == 0 && inp->mctx->get_size() == 1 && history->ne[1] == 1 &&
         history->type == GGML_TYPE_F32 && l.ssm_conv1d->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(history) && ggml_is_contiguous(l.ssm_conv1d) &&
@@ -422,13 +425,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
     }
 
-    // decay on the first update, read on the last one
-    // Earlier query results are discarded. Repeating avoids a CPU-only leading pad on Metal.
-    q = ggml_repeat_4d(ctx0, q, d, h, r, n_tokens);
-    g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
-
-    // the delta-net kernel expects a square state
-    value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
     auto * states = inp->mctx->get_s_l(il);
     const bool single = moe_slots && s == 1 && states->ne[1] == 1 && inp->mctx->get_head() == 0 &&
             inp->mctx->get_size() == 1 && cparams.n_rs_seq == 0 && states->type == GGML_TYPE_F32;
@@ -437,20 +433,71 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     // A fresh sequence reads the same zero row but still updates each layer's own state.
     auto * state = direct ? states : fresh && zero_state ? zero_state : build_rs(inp, states, hparams.n_embd_s(), s);
     if (fresh) zero_state = state;
-    state = ggml_reshape_4d(ctx0, state, d, d, h, s);
-    auto * out = build_recurrent_attn(inp, states,
-            ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
-            ggml_reshape_4d(ctx0, value, d, h, t*r, s),
-            ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
-            ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
-    if (single && t >= 64 && h == 24 && d == 128 && v == 64 && r == 3 &&
-        out->view_src && out->view_src->op == GGML_OP_GATED_DELTA_NET) {
-        out->view_src->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_GDP;
+    auto * gate = build_lora_mm(l.wqkv_gate, x);
+    ggml_tensor * out;
+    if (single && (t >= 64 || direct) && h == 24 && d == 128 && v == 64 && r == 3 &&
+            ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(g) &&
+            ggml_is_contiguous(beta) && ggml_is_contiguous(states) && ggml_is_contiguous(state) &&
+            value->nb[3] == channels*sizeof(float) && value->nb[2] == v*h*sizeof(float)) {
+        // Keep only the final read of each three-step update, without repeating queries or padding values.
+        ggml_tensor * inputs[] = {q, k, value, g, beta, state, states};
+        out = ggml_custom_4d(ctx0, GGML_TYPE_F32, v*h, t, 1, 1, inputs, 7,
+                [](ggml_tensor * dst, int, int, void *) {
+                    const auto * q = (const float *) dst->src[0]->data;
+                    const auto * k = (const float *) dst->src[1]->data;
+                    const auto * v = (const float *) dst->src[2]->data;
+                    const auto * g = (const float *) dst->src[3]->data;
+                    const auto * beta = (const float *) dst->src[4]->data;
+                    const auto * initial = (const float *) dst->src[5]->data;
+                    auto * cache = (float *) dst->src[6]->data;
+                    const int stride = dst->src[2]->nb[3]/sizeof(float);
+                    for (int h = 0; h < 24; ++h) {
+                        for (int r = 0; r < 64; ++r) {
+                            const int offset = (h*128+r)*128;
+                            float * row = cache + offset;
+                            if (cache != initial) std::copy_n(initial + offset, 128, row);
+                            for (int t = 0; t < dst->ne[1]; ++t) {
+                                for (int j = 0; j < 3; ++j) {
+                                    const int step = (3*t+j)*24+h;
+                                    float proj = 0;
+                                    const float decay = j == 0 ? std::exp(g[t*24+h]) : 1.0f;
+                                    for (int i = 0; i < 128; ++i) {
+                                        row[i] *= decay;
+                                        proj += row[i]*k[step*128+i];
+                                    }
+                                    const float delta = (v[t*stride+(j*24+h)*64+r]-proj)*beta[step];
+                                    for (int i = 0; i < 128; ++i) row[i] += delta*k[step*128+i];
+                                }
+                                float y = 0;
+                                for (int i = 0; i < 128; ++i) y += row[i]*q[(t*24+h)*128+i];
+                                ((float *)dst->data)[(t*24+h)*64+r] = y/std::sqrt(128.0f);
+                            }
+                        }
+                        std::fill_n(cache + (h*128+64)*128, 64*128, 0.0f);
+                    }
+                }, 1, nullptr);
+        out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_GDP;
+        ggml_build_forward_expand(gf, out);
+        if (t >= 1024) ggml_build_forward_expand(gf, gate);
+    } else {
+        // decay on the first update, read on the last one
+        // Earlier query results are discarded. Repeating avoids a CPU-only leading pad on Metal.
+        q = ggml_repeat_4d(ctx0, q, d, h, r, n_tokens);
+        g = ggml_pad(ctx0, ggml_reshape_3d(ctx0, g, h, 1, n_tokens), 0, r - 1, 0, 0);
+
+        // the delta-net kernel expects a square state
+        value = ggml_pad(ctx0, value, d - v, 0, 0, 0);
+        state = ggml_reshape_4d(ctx0, state, d, d, h, s);
+        out = build_recurrent_attn(inp, states,
+                ggml_reshape_4d(ctx0, q,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, k,     d, h, t*r, s),
+                ggml_reshape_4d(ctx0, value, d, h, t*r, s),
+                ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
+                ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);
+        out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+        out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
     }
-    out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
-    out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wqkv_gate, x)));
+    out = ggml_mul(ctx0, out, ggml_silu(ctx0, gate));
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);

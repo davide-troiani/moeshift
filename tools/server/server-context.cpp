@@ -926,7 +926,7 @@ private:
                 llama_n_rs_seq(ctx_tgt) == qwen4_verify::proposals && params_base.n_parallel == 1;
         avoid_prefill_splits = !params_base.moe_experts.empty() &&
             llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
-            (std::string(architecture) == "inkling2_loop" ||
+            (std::string(architecture) == "inkling2_loop" || model_tgt->arch == LLM_ARCH_NEMOCHONK ||
              (std::string(architecture) == "qwen4exp" && llama_model_n_embd(model_tgt) == 2048 &&
               (llama_model_n_layer(model_tgt) == 40 || verify_qwen4) && llama_n_expert_used(ctx_tgt) == 8));
 

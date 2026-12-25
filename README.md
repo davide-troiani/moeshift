@@ -37,6 +37,12 @@ Test conditions:
 
 ## Tests and benchmarks
 
+### NemoChonk Nano 95B-A7B GSQ-RCO IQ3_S on a 24 GB M4 Pro
+
+| Input tokens | Decode | Prefill | Peak RAM |
+|---:|---:|---:|---:|
+| [5,984](benchmarks/long.json) | **24.16 tok/s** | **525.91 tok/s** | **4.20 GB** |
+
 ### Qwen4-35B-A3B on a 24 GB M5 Pro
 
 With the model loaded, MoEShift streamed the first token in **1.33 s** and

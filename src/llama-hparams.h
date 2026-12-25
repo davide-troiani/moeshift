@@ -129,6 +129,10 @@ struct llama_hparams {
     bool     expert_weights_norm  = false;
     uint32_t expert_gating_func   = LLAMA_EXPERT_GATING_FUNC_TYPE_NONE;
     uint32_t moe_every_n_layers   = 0;
+    bool     router_bias_on_logits = false;
+    float    relu_clamp = 0.0f;
+    uint32_t ssm_householder_count = 0;
+    float    ssm_decay_min = 0.0f;
     uint32_t moe_latent_size      = 0;
     uint32_t nextn_predict_layers = 0;
 

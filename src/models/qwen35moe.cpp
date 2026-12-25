@@ -1,7 +1,6 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 #include "llama-moe-tensor-loader.h"
-#include "llama-moe-slot.h"
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,        hparams.n_ff_exp, false);
@@ -223,18 +222,7 @@ llama_model_qwen35moe::graph::graph(const llama_model & model, const llm_graph_p
         ggml_tensor * attn_post_norm = build_norm(cur, model.layers[il].attn_post_norm, nullptr, LLM_NORM_RMS, il);
         cb(attn_post_norm, "attn_post_norm", il);
 
-        ggml_tensor * lookahead_next = nullptr;
-        if (moe_slots && moe_slots->lookahead_prefetch_enabled() && moe_decode_phase &&
-            il + 1 < n_transformer_layers && model.layers[il + 1].ffn_gate_inp != nullptr) {
-            ggml_tensor * prefetch_router_logits = build_lora_mm(model.layers[il + 1].ffn_gate_inp, attn_post_norm);
-            cb(prefetch_router_logits, "prefetch_router_logits", il);
-            lookahead_next = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, prefetch_router_logits, moe_slots->lookahead_prefetch_depth()));
-            cb(lookahead_next, "prefetch_topk", il);
-            ggml_build_forward_expand(gf, lookahead_next);
-        }
-        if (moe_slots) {
-            moe_slots->set_lookahead_pred(lookahead_next);
-        }
+        build_moe_lookahead(attn_post_norm, il + 1 < n_transformer_layers ? &model.layers[il + 1] : nullptr, il);
         // MOE FFN layer
         cur = build_layer_ffn(attn_post_norm, il);
         cb(cur, "ffn_out", il);

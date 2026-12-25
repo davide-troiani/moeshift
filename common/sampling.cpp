@@ -558,9 +558,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         p.top_p > 0 && p.top_n_sigma < 0 && p.samplers == defaults) {
         const auto * model = llama_get_model(ctx);
         char arch[32];
-        if (llama_model_n_embd(model) == 2048 && llama_n_expert_used(ctx) == 8 &&
-            llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
-            std::string(arch) == "qwen4exp" && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        if (llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch)) > 0 &&
+            ((llama_model_n_embd(model) == 2048 && llama_n_expert_used(ctx) == 8 && std::string(arch) == "qwen4exp") ||
+             (llama_model_n_embd(model) == 3072 && llama_n_expert_used(ctx) == 10 && std::string(arch) == "nemochonk")) &&
+            llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
             !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx)) {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             const int n = llama_vocab_n_tokens(llama_model_get_vocab(model));

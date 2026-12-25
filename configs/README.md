@@ -36,7 +36,7 @@ expert banks, growing KV buffers or the GPU keepalive.
 
 Both kinds of model configurations can coexist under `models`. Existing SSD model configurations need
 no migration. Architecture comes from the GGUF, not the alias: `moe-experts`
-requires `qwen4exp`, `qwen35moe` or `inkling2_loop` and a matching manifest. Invalid experts cause
+requires `qwen4exp`, `qwen35moe`, `inkling2_loop` or `nemochonk` and a matching manifest. Invalid experts cause
 an error; the server never silently switches to ordinary loading.
 Qwen models may also use ordinary loading by omitting the expert settings.
 A full Qwen model may require substantially more memory than its SSD model configuration.
@@ -44,6 +44,24 @@ A full Qwen model may require substantially more memory than its SSD model confi
 See [architectures and verification status](../docs/supported-architectures.md).
 The wizard prepares experts for the three presets. Use the manual setup steps
 below to configure a model outside the wizard.
+
+## Mistral 5 Nano Preview
+
+Use [nemochonk.json](nemochonk.json) for MXFP4_MOE or GSQ-RCO IQ3_S.
+Set `model` to the single IQ3_S file or the first MXFP4_MOE shard, keeping
+both shards together. Set `moe-experts` to the directory extracted from
+that GGUF using the manual steps below.
+NemoChonk needs no n-gram file. The 28 routed layers select 10 of 512
+experts per token. Keep the prefill bank at 512 so any selection fits.
+The example uses an 8,192-token context, F16 KV cache and a 6,144-token
+prefill limit. This fits [the long benchmark](../benchmarks/long.json)
+in one batch with room for its reply. Lower `prefill-max-tokens` to reduce
+temporary memory at the cost of more passes over the expert files.
+The preset enables [selective weight mapping](#selective-weight-mapping),
+GPU keepalive and [six protected slots](../docs/les/protected-decode-cache.md)
+per routed layer. It keeps the three lookahead slots and sets
+`LLAMA_MOE_PREFETCH_READ` to zero, so decode reads experts on demand.
+See [adaptive prefill](../docs/les/adaptive-prefill.md) for memory use.
 
 ## Manual setup
 
@@ -197,7 +215,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4 and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
-| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots and read at most `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |
+| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots. NemoChonk uses demand reads (`0`). Other presets read up to `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
@@ -219,8 +237,8 @@ An invalid user configuration can be reconfigured interactively. MoEShift report
 With `"no-mmap": false` the worker maps the token embedding, output weights and
 compatible Metal vision projector read-only from the GGUF files.
 On Qwen4-35B-A3B, Metal can release the mapped projector until the first
-image arrives. For streamed Qwen4-35B-A3B the mapping also includes other eligible CPU and Metal
-weights of at least 256 KiB. The worker avoids copying those tensors into
-private memory. macOS can reclaim clean file-backed pages and read them
+image arrives. For streamed Qwen4-35B-A3B and NemoChonk the mapping also
+includes other eligible CPU and Metal weights of at least 256 KiB. The
+worker avoids copying those tensors into private memory. macOS can reclaim clean file-backed pages and read them
 again as needed. The expert slots and KV cache still use runtime buffers.
 Set `"no-mmap": true` to disable selective mapping.

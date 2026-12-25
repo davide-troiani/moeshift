@@ -275,14 +275,17 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
 }
 
 // Exercise both output partitions and an incomplete final 32-token panel.
-static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m) {
+static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m, bool uniform = false) {
     constexpr int n = 1025;
     auto * ctx = ggml_init({4*1024*1024, nullptr, true});
     auto * graph = ggml_new_graph(ctx);
-    const bool routed = m == 512 || k == 512;
-    auto * ids = routed ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, n) : nullptr;
-    auto * w = ggml_new_tensor_3d(ctx, type, k, m, routed ? 256 : 1);
-    auto * x = routed ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, k == 512 ? 8 : 1, n)
+    const bool nano = m == 768;
+    const bool routed = nano || m == 512 || k == 512;
+    const int active = nano ? 10 : 8;
+    const int experts = nano ? 512 : 256;
+    auto * ids = routed ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, active, n) : nullptr;
+    auto * w = ggml_new_tensor_3d(ctx, type, k, m, routed ? experts : 1);
+    auto * x = routed ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, k == 512 || nano ? active : 1, n)
                       : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
     auto project = [&]() { return routed ? ggml_mul_mat_id(ctx, w, x, ids) : ggml_mul_mat(ctx, w, x); };
     auto * reference = project();
@@ -300,17 +303,18 @@ static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m
         // The IQ blocks start with a half scale. Vary the
         // scale across experts so that a wrong expert index fails the test.
         for (auto & v : bytes) v = rng() & 255;
-        for (int e = 0; e < 256; ++e) {
+        for (int e = 0; e < experts; ++e) {
             const auto scale = ggml_fp32_to_fp16((e+1)*1e-5f);
             for (size_t j = 0; j < bytes.size(); j += ggml_type_size(type)) {
                 std::memcpy(bytes.data()+j, &scale, sizeof(scale));
             }
             ggml_backend_tensor_set(w, bytes.data(), e*bytes.size(), bytes.size());
         }
-        std::vector<int32_t> routes(n*8);
+        std::vector<int32_t> routes(n*active);
         for (int t = 0; t < n; ++t) {
-            for (int i = 0; i < 8; ++i) {
-                routes[t*8+i] = i < 2 ? 255-i : (t*17+i)%251;
+            for (int i = 0; i < active; ++i) {
+                routes[t*active+i] = uniform ? (t*active+i)%experts :
+                        i < 2 ? experts-1-i : (t*17+i)%(experts-5);
             }
         }
         ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
@@ -322,6 +326,10 @@ static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m
     }
     data.resize(ggml_nelements(x));
     for (auto & v : data) v = random(rng);
+    if (nano || k == 12288) {
+        // Alternate all-zero columns with live ones in every 32-row panel.
+        for (size_t i = 0; i < data.size(); i += 2) data[i] = 0;
+    }
     ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) throw std::runtime_error("graph failed");
     std::vector<float> expected(ggml_nelements(reference)), result(expected.size());
@@ -343,6 +351,9 @@ int main() {
     for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
         ok &= test_projection(backend, type, 4096, 2048);
     }
+    ok &= test_projection(backend, GGML_TYPE_Q8_0, 12288, 3072);
+    ok &= test_projection(backend, GGML_TYPE_IQ3_XXS, 4096, 768);
+    ok &= test_projection(backend, GGML_TYPE_IQ3_XXS, 4096, 768, true);
     ok &= test_projection(backend, GGML_TYPE_Q8_0, 8192, 260);
     ok &= test_projection(backend, GGML_TYPE_Q5_K, 2048, 12288);
     for (auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {

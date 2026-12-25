@@ -22,7 +22,7 @@ protected tier. The CLI override is `--moe-protected-slots N`.
 ## Slot ownership
 
 Each enabled layer or loop visit budgets **15 base slots** (12 decode + 3
-prefetch). The Qwen4 and Inkling presets add **6 extra slots**. Flash Next
+prefetch). Qwen4, Inkling and NemoChonk add **6 extra slots**. Flash Next
 adds **24 extra slots**. Recent and protected are logical groups. Promotion
 and demotion change metadata without moving expert weights or tensor addresses.
 
@@ -53,11 +53,12 @@ lookahead ranks eight candidates for the next layer and skips cached experts
 before applying the read limit. This can increase SSD traffic without adding
 slots or changing the router's selection.
 
-On packed Qwen4-35B-A3B, setting `LLAMA_MOE_PREFETCH_READ` to `0` skips the
+On packed Qwen4-35B-A3B and NemoChonk, setting `LLAMA_MOE_PREFETCH_READ` to `0` skips the
 lookahead projection and loads experts on demand. Keep lookahead enabled
 with depth 3 to preserve the window layout. All 15 base slots remain available.
 This trades advance reads for less GPU work and can help with a large protected
-cache. A smaller cache or a cold SSD may benefit from the default two reads.
+cache. NemoChonk uses zero in its preset. A smaller cache or a cold SSD may
+benefit from trying two reads.
 
 With the Inkling 2 Mini preset, 48 visits use 24 decode windows. Each block
 inside the loop uses a single window with 45 recent and 18 protected slots.
@@ -87,7 +88,7 @@ weights or precision. The half-life is not a measured optimum for every workload
 ## Capacity and memory
 
 The protected-slot limit is `min(prefill bank, expert count, 1024) - 15`.
-With the example prefill banks, valid values are 0–497 for Flash Next,
+With the example prefill banks, valid values are 0–497 for Flash Next and NemoChonk,
 0–241 for Qwen4 and 0–113 for Inkling 2 Mini. Invalid capacities are rejected.
 
 | Tested quantization | Expert layers | Extra memory per protected slot across layers |
@@ -95,6 +96,7 @@ With the example prefill banks, valid values are 0–497 for Flash Next,
 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS | 40 | 47.3006 MB |
 | Qwen4-35B-A3B UD-Q4_K_M | 40 | 78.7087 MB |
 | Flash Next GSQ-RCO IQ3_XXS | 48 | 83.8144 MB |
+| Mistral 5 Nano Preview MXFP4_MOE | 28 | 93.5854 MB |
 | Inkling 2 Mini UD-Q4_K_XL | 48 visits over 24 blocks | 230.9161 MB |
 
 These are expert tensor bytes (decimal). On Inkling, the shared window cap limits

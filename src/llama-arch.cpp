@@ -127,6 +127,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_COGVLM,           "cogvlm"           },
     { LLM_ARCH_RND1,             "rnd1"             },
     { LLM_ARCH_PANGU_EMBED,      "pangu-embedded"   },
+    { LLM_ARCH_NEMOCHONK,        "nemochonk"        },
     { LLM_ARCH_MISTRAL3,         "mistral3"         },
     { LLM_ARCH_DFLASH,           "dflash"           },
     { LLM_ARCH_MISTRAL4,         "mistral4"         },
@@ -208,6 +209,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_EXPERT_GROUP_SCALE,                "%s.expert_group_scale"                },
     { LLM_KV_EXPERTS_PER_GROUP,                 "%s.experts_per_group"                 },
     { LLM_KV_MOE_EVERY_N_LAYERS,                "%s.moe_every_n_layers"                },
+    { LLM_KV_ROUTER_BIAS_SPACE,             "%s.router_bias_space" },
+    { LLM_KV_SSM_DECAY_MIN,                 "%s.ssm.decay_min" },
     { LLM_KV_MOE_LATENT_SIZE,                   "%s.moe_latent_size"                   },
     { LLM_KV_NEXTN_PREDICT_LAYERS,              "%s.nextn_predict_layers"              },
     { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
@@ -438,6 +441,16 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_UP_SHEXP,                           "blk.%d.ffn_up_shexp" },
     { LLM_TENSOR_FFN_DOWN_SHEXP,                         "blk.%d.ffn_down_shexp" },
     { LLM_TENSOR_FFN_EXP_PROBS_B,                        "blk.%d.exp_probs_b" },
+    { LLM_TENSOR_HC_HEAD_READ,                            "hc_head_read" },
+    { LLM_TENSOR_HC_MOE_READ,                             "blk.%d.hc_moe_read" },
+    { LLM_TENSOR_HC_ATTN_MIX,                             "blk.%d.hc_attn_mix" },
+    { LLM_TENSOR_HC_ATTN_READ,                            "blk.%d.hc_attn_read" },
+    { LLM_TENSOR_HC_ATTN_WRITE,                           "blk.%d.hc_attn_write" },
+    { LLM_TENSOR_HC_FFN_MIX,                              "blk.%d.hc_ffn_mix" },
+    { LLM_TENSOR_HC_FFN_READ,                             "blk.%d.hc_ffn_read" },
+    { LLM_TENSOR_HC_FFN_WRITE,                            "blk.%d.hc_ffn_write" },
+    { LLM_TENSOR_FFN_PRE_EXP_NORM,                        "blk.%d.ffn_pre_exp_norm" },
+    { LLM_TENSOR_FFN_ROUTED_NORM,                         "blk.%d.ffn_routed_norm" },
     { LLM_TENSOR_FFN_LATENT_DOWN,                        "blk.%d.ffn_latent_down" },
     { LLM_TENSOR_FFN_LATENT_UP,                          "blk.%d.ffn_latent_up" },
     { LLM_TENSOR_ATTN_NORM_2,                            "blk.%d.attn_norm_2" },
@@ -897,6 +910,16 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_NEXTN_SHARED_HEAD_NORM,     {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     // Nemotron 3 Super
     // latent projections feed ggml_mul_mat, the buft probe must use MUL_MAT to keep them on GPU
+    {LLM_TENSOR_HC_HEAD_READ,               {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_MOE_READ,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_ATTN_MIX,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_ATTN_READ,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_ATTN_WRITE,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_FFN_MIX,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_FFN_READ,                {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_HC_FFN_WRITE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
+    {LLM_TENSOR_FFN_PRE_EXP_NORM,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_ROUTED_NORM,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_FFN_LATENT_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_LATENT_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FC,                         {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL_MAT}},
@@ -1015,6 +1038,7 @@ bool llm_arch_is_recurrent(const llm_arch & arch) {
 
 bool llm_arch_is_hybrid(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_QWEN4EXP:
         case LLM_ARCH_JAMBA:
@@ -1060,6 +1084,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
 
 bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
     switch (arch) {
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_GROK:
         case LLM_ARCH_MPT:
@@ -1092,5 +1117,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
 }
 
 bool llm_arch_supports_les(const llm_arch & arch) {
-    return arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_INKLING2_LOOP;
+    return arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE ||
+           arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_NEMOCHONK;
 }

@@ -50,6 +50,10 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
         for (int64_t i = 0; i < ne; i++) {
             tmp[i] = dis(gen);
         }
+        // Keep NemoChonk's residual streams above FP16 underflow with identity mixes.
+        if (strstr(tensor->name, "hc_") && strstr(tensor->name, "_mix.weight") && ne == 9) {
+            tmp = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        }
         ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
     } else if (tensor->type == GGML_TYPE_F16) {
         std::vector<ggml_fp16_t> tmp(ne);
@@ -233,6 +237,17 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     ms.add_kv(LLM_KV_SSM_STATE_SIZE,            uint32_t(128));
     ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,        n_head);
     ms.add_kv(LLM_KV_SSM_GROUP_COUNT,           arch == LLM_ARCH_PLAMO2 ? 0 : uint32_t(2));
+    if (arch == LLM_ARCH_NEMOCHONK) {
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, std::vector<uint32_t>{0, 1});
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH, std::vector<uint32_t>{n_ff, 0});
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, std::vector<uint32_t>{0, n_ff});
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,         n_head*64);
+        ms.add_kv(LLM_KV_HYPER_CONNECTION_COUNT, uint32_t(3));
+        ms.add_kv(LLM_KV_ROUTER_BIAS_SPACE,      "score");
+        ms.add_kv(LLM_KV_MOE_LATENT_SIZE,        n_embd/2);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,   3.16f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,    true);
+    }
     ms.add_kv(LLM_KV_KDA_HEAD_DIM,              uint32_t(128));
     ms.add_kv(LLM_KV_WKV_HEAD_SIZE,             n_embd/n_head);
     ms.add_kv(LLM_KV_SHORTCONV_L_CACHE,         uint32_t(3));
@@ -349,6 +364,7 @@ static std::vector<float> get_logits(
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_GROK:
         case LLM_ARCH_QWEN2MOE:

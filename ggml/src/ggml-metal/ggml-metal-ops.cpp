@@ -372,12 +372,42 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_CUSTOM:
             {
                 const int kind = node->op_params[GGML_MOE_PIPELINE_PARAM];
+                if (kind == GGML_NEMO_GDP) {
+                    n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
+                    break;
+                }
+                if (kind == GGML_NEMO_INDEX4 || kind == GGML_NEMO_RELU_SQR || kind == GGML_NEMO_WRITE || kind == GGML_NEMO_CONV) {
+                    const char * name = kind == GGML_NEMO_INDEX4 ? "kernel_nemo_index4" :
+                                        kind == GGML_NEMO_CONV ? "kernel_nemo_conv" :
+                                        kind == GGML_NEMO_WRITE ? (node->src[1]->type == GGML_TYPE_F32 ?
+                                            "kernel_nemo_write_f32" : "kernel_nemo_write") : "kernel_nemo_relu_sqr";
+                    auto pipeline = ggml_metal_library_get_pipeline(ctx->lib, name);
+                    if (!pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(ctx->lib, name, name, nullptr);
+                    ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+                    ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node), 0);
+                    if (kind != GGML_NEMO_RELU_SQR) {
+                        for (int i = 0; node->src[i]; ++i)
+                            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[i]), 1+i);
+                    }
+                    if (kind == GGML_NEMO_CONV) {
+                        uint32_t count = node->ne[1];
+                        ggml_metal_encoder_set_bytes(ctx->enc, &count, sizeof(count), 7);
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[0]/128, (count+3)/4, 1, 128, 1, 1);
+                    } else if (kind == GGML_NEMO_WRITE) {
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[1]/128, 1, 1, 128, 1, 1);
+                    } else {
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[0]/256, ggml_nrows(node), 1, 64, 1, 1);
+                    }
+                    break;
+                }
                 GGML_ASSERT(kind == GGML_QWEN4_CONV || kind == GGML_QWEN4_STEP || kind == GGML_QWEN4_INJECT4 ||
                             kind == GGML_QWEN4_POOL4 || kind == GGML_QWEN4_QSA4 ||
                             kind == GGML_QWEN4_MIX4 || kind == GGML_QWEN4_MOE8);
                 const char * name = kind == GGML_QWEN4_CONV ? "kernel_qwen4_conv" :
                                     kind == GGML_QWEN4_STEP ? "kernel_qwen4_step" :
                                     kind == GGML_QWEN4_INJECT4 ? "kernel_qwen4_inject4" :
+                                    kind == GGML_QWEN4_MOE8 && node->ne[0] == 768 ?
+                                        (node->src[2] ? "kernel_nemo_merge10" : "kernel_nemo_moe10") :
                                     kind == GGML_QWEN4_MOE8 ? (node->src[2] ? "kernel_qwen4_merge8" : "kernel_qwen4_moe8") :
                                     kind == GGML_QWEN4_MIX4 ? "kernel_qwen4_mix4" :
                                     kind == GGML_QWEN4_QSA4 ? "kernel_qwen4_qsa4" : "kernel_qwen4_pool4";
@@ -421,7 +451,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     if (kind == GGML_QWEN4_MOE8 && node->src[2]) {
                         ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[2]), 3);
                     }
-                    ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 4, node->ne[1], 1, 128, 1, 1);
+                    if (kind == GGML_QWEN4_MOE8 && node->ne[0] == 768)
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 3, node->ne[1], 1, 64, 1, 1);
+                    else
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 4, node->ne[1], 1, 128, 1, 1);
                 } else {
                     ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[1], 1, 1, 128, 1, 1);
                 }
@@ -510,7 +543,7 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
-                n_fuse = ggml_metal_op_mul_mat_id(ctx, idx, 0);
+                n_fuse = ggml_metal_op_mul_mat_id(ctx, idx, 0, false);
             } break;
         case GGML_OP_GET_ROWS:
             {
@@ -1825,8 +1858,9 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    const bool grouped = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_GDN4;
-    const char * name = "kernel_qwen4_gdn4";
+    const bool gdp = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_GDP;
+    const bool grouped = gdp || op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_GDN4;
+    const char * name = gdp ? "kernel_nemo_gdp" : "kernel_qwen4_gdn4";
     auto pipeline = grouped ? ggml_metal_library_get_pipeline(lib, name)
                             : ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
     if (grouped && !pipeline.pipeline) pipeline = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
@@ -1881,6 +1915,11 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[5]), ida++); // state
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         ida++); // dst
 
+    if (gdp) {
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[6]), ida++);
+        ggml_metal_encoder_dispatch_threadgroups(enc, 4, 24, 1, 32, 4, 1);
+        return 1;
+    }
     const int nsg = grouped ? 4 : pipeline.nsg;
     const int rows = grouped ? 4 : 1;
     ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/(rows*nsg), op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
@@ -2540,7 +2579,7 @@ size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
     return ggml_type_size(GGML_TYPE_I32)*ne02*ne21;
 }
 
-int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped) {
+int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped, bool relu) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
@@ -2593,9 +2632,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped) {
 
         // Each non-empty tile owns 32 token indices plus a header. Even with
         // one partial tile per expert this fits the existing dense ID scratch.
-        const int n_tiles = mapped ? mapped : (ne21*8 + 31)/32 + 256;
-        const bool compact = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES &&
-                ne02 == 256 && ne20 == 8 && ne21 >= 64 && ne21 <= 32768 && ggml_is_contiguous(op->src[2]);
+        const int n_tiles = mapped ? mapped : (ne21*ne20 + 31)/32 + ne02;
+        const bool nemo_mapped = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_ROUTED;
+        const bool compact = (nemo_mapped || op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES) &&
+                ((ne02 == 256 && ne20 == 8) || (ne02 == 512 && ne20 == 10)) &&
+                ne21 >= 64 && ne21 <= 32768 && ggml_is_contiguous(op->src[2]);
         // extra buffers for intermediate id mapping
         ggml_metal_buffer_id bid_tpe = bid_dst;
         bid_tpe.offs += ggml_nbytes(op);
@@ -2603,7 +2644,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped) {
         ggml_metal_buffer_id bid_ids = bid_tpe;
         bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
 
-        if (!mapped) {
+        if (!mapped && !nemo_mapped) {
             ggml_metal_kargs_mul_mm_id_map0 args = {
                 ne02,
                 ne10,
@@ -2663,7 +2704,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped) {
                 /*.ne0   =*/ ne0,
                 /*.ne1   =*/ ne1,
                 /*.r2    =*/ r2,
-                /*.r3    =*/ int16_t(compact ? 0 : r3),
+                /*.r3    =*/ int16_t(relu ? -1 : compact ? 0 : r3),
             };
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -4715,8 +4756,10 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
     if (op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_QSA4 &&
             ne00 >= 1024 && nth == 1024 && top_k >= 1024 &&
             ne02 == 1 && ne03 == 1 && ggml_is_contiguous(op->src[0])) {
-        if (ne01 >= 128 && top_k == 2051 &&
-                op->src[0]->op == GGML_OP_CUSTOM && op->src[0]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_QSA4) {
+        if (ne01 >= 128 && ((top_k == 2048 && (op->src[0]->op == GGML_OP_ADD || (op->src[0]->op == GGML_OP_CUSTOM &&
+                 op->src[0]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_INDEX4))) ||
+                (top_k == 2051 && op->src[0]->op == GGML_OP_CUSTOM &&
+                 op->src[0]->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_QSA4))) {
             const char * select = ne00 <= 6144 ? "kernel_qwen4_select6" :
                         ne00 <= 24576 ? "kernel_qwen4_select24" :
                         ne00 <= 65536 ? "kernel_qwen4_select64" : "kernel_qwen4_select_long";

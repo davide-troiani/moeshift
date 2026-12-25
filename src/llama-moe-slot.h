@@ -60,6 +60,7 @@ public:
     /// 下次 process() / llama_decode 会自动再包。页内容作废，必须清 LRU。
     void park_expert_memory();
     void ensure_unparked();
+    void start_prefill(int n_tokens);
     bool adaptive_phase_change(bool decode) const;
     void set_adaptive_phase(bool decode);
 

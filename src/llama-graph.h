@@ -912,6 +912,8 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    void build_moe_lookahead(ggml_tensor * cur, const llama_layer * next, int il) const;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_qwen_moe_ffn(ggml_tensor * cur, const llama_layer & layer, int il);
 
@@ -1009,6 +1011,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
+    ggml_tensor * build_top_k_mask(ggml_tensor * kq_mask, ggml_tensor * top_k) const;
+
     llm_graph_input_attn_kv * build_attn_inp_kv() const;
 
     ggml_tensor * build_attn(
@@ -1023,7 +1027,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * mask = nullptr) const;
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 

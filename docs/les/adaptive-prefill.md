@@ -11,7 +11,7 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | Setting | Default | Effect |
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
-| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next / Inkling. A larger bank can reduce SSD reads, using more memory. |
+| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
 | `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 reuses the allocation for decode windows. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
@@ -23,13 +23,37 @@ The presets use window 12 and prefetch depth 3. See
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
-limit. With SSD streaming, Inkling and Qwen4-35B-A3B skip checkpoint splits
+limit. With SSD streaming, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
 when the request sets `cache_prompt` to `false`. This avoids rereading experts
 for short batches at the user boundary and the end of the prompt. Different
 batch boundaries can change numerical rounding and the generated text, even
 at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
-for Qwen4, 512 for Flash Next, and 128 for Inkling 2 Mini.
+for Qwen4, 512 for Flash Next and NemoChonk, and 128 for Inkling 2 Mini.
+
+NemoChonk Nano sizes each of its two prefill buffers for the largest of the
+28 routed layers. Each buffer holds 1,632 MiB for MXFP4_MOE or 1,320 MiB
+for the tested GSQ-RCO IQ3_S file. The latter mixes IQ3_S, IQ3_XXS, IQ2_S
+and IQ2_XXS experts. The reader uses each layer's actual stride.
+With the pipeline enabled, 512 prompt slots, zero retained slots and enough
+space in the shared Metal allocation, prefill alternates the two buffers.
+At 1,024 tokens or more the SSD reader loads the next routed layer
+while Metal uses the current one. It skips dense layers. Shorter batches
+read selected experts. The second region reuses space reserved for decode.
+Setting `LLAMA_MOE_PREFILL_PIPELINE` to `0` keeps the single-bank reader.
+
+On M4 Pro with shared storage and 512-bit SME, Nano batches of 1,024–8,192
+tokens can split dense and routed IQ projections between Metal and the CPU.
+Metal prepares the same half-precision inputs for both. SME accumulates in
+FP32 and skips a column of a down projection only when all 32 activations
+in the tile are zero. If no expert has 32 rows, Metal handles all routes.
+The shared workspace is released at the start of streamed decode.
+
+Metal skips the empty half of partial expert tiles, applies the F16 attention
+mask while combining the indexer scores and shares keys and queries across
+16 state rows in the recurrent update. For batches of 2,048–8,192 tokens,
+builds with Accelerate can also split Q8_0 projections and the busiest MXFP4
+experts. Different accumulation orders can change rounding and generated text.
 
 Inkling groups adjacent experts from the packed file into a single vectored
 read, writing each one straight into its slot. With the prefill pipeline
@@ -92,8 +116,8 @@ the missing experts. Unsupported tensor layouts use the ordinary operations.
 Set `env.LLAMA_MOE_QUIET` to `0` for diagnostics such as `adaptive-batch`,
 `adaptive phase=prefill/decode`, `phase-scratch`, and `protected-cache`.
 
-The pipeline stages at most 1,200 MiB of expert data per layer; larger layers
-use bounded slot reads instead.
+The separate staging buffer is limited to 1,200 MiB per layer. Larger layers
+use bounded slot reads unless they can stream directly into Metal memory.
 
 ## Code and verification
 

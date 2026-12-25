@@ -19,6 +19,11 @@ target_link_libraries(ggml-metal PRIVATE
                       ${METALKIT_FRAMEWORK}
                       )
 
+if (GGML_ACCELERATE AND ACCELERATE_FRAMEWORK)
+    target_compile_definitions(ggml-metal PRIVATE GGML_USE_ACCELERATE ACCELERATE_NEW_LAPACK)
+    target_link_libraries(ggml-metal PRIVATE ${ACCELERATE_FRAMEWORK})
+endif()
+
 if (GGML_METAL_NDEBUG)
     add_compile_definitions(GGML_METAL_NDEBUG)
 endif()

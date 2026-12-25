@@ -77,6 +77,13 @@ See [adaptive prefill](../docs/les/adaptive-prefill.md) for memory use.
    and put it next to shard 1. The setup wizard handles this naming when it
    downloads the files or uses a local copy.
 
+   To save 29 GB, Qwen4 also runs with the IQ4_NL copy of the same table from
+   Unsloth ([`UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf`][qwen4-ngram-iq4nl],
+   11.5 GB, already numbered as shard 2 of 2). Name it like the BF16 table above.
+   [Unsloth's notes][qwen4-engram] report a 0.076 median relative RMSE per row
+   against BF16. The setup wizard offers it with 64K or 96K context; the 96K
+   preset sets `cache-ram` to `0` so it fits a 16 GB Mac.
+
 2. Prepare and verify the experts. For a Homebrew install, the example below
    assumes the Qwen4 GGUF shards are in Downloads. Adjust `MODEL` for your file
    (use the first shard for a split model) and choose a new or empty `EXPERTS`
@@ -108,6 +115,8 @@ See [adaptive prefill](../docs/les/adaptive-prefill.md) for memory use.
 
 [qwen4-model]: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf?download=true
 [qwen4-ngram]: https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/5ad37d0645bfce69cab202c1077fad1243e25bed/ngram/Qwen4-35B-A3B-ngram-BF16.gguf?download=true
+[qwen4-ngram-iq4nl]: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf?download=true
+[qwen4-engram]: https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/3260a77d6f04ad2a5b227b1915b6a1d148140fad/engram/README.md
 
 ## Qwen4 GSQ-RCO IQ3_XXS
 
@@ -211,6 +220,7 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
+| `args.cache-ram` | Optional. Host-memory limit in MiB for the server's prompt cache; unset keeps llama.cpp's default (`8192`), `0` disables it, `-1` removes the limit. A single-slot agent reuses its own context without this cache, so `0` leaves more memory for larger `ctx-size` on 16 GB Macs. |
 | `args.no-mmap` | `false` for Qwen4 to enable [selective weight mapping](#selective-weight-mapping) on Apple Silicon; `true` to disable mapping. |
 | `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
 | `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4 and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |

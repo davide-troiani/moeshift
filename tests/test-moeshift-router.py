@@ -194,7 +194,7 @@ class RouterTest(RouterFixture):
         self.path.write_text(json.dumps(self.config))
         self.proc = subprocess.Popen(
             [BINARY, "--config", str(self.path), "--ctx-size", "8192", "--timeout", "1200",
-             "--moe-protected-slots", "23", "--moe-decode-window", "12"],
+             "--moe-protected-slots", "23", "--moe-decode-window", "12", "--cache-ram", "0"],
             env=dict(os.environ, MOESHIFT_ROUTER_TEST_LOG=str(self.events)),
             stdout=self.log, stderr=self.log)
         deadline = time.monotonic() + 5
@@ -207,6 +207,7 @@ class RouterTest(RouterFixture):
             time.sleep(0.05)
         response = self.infer("a")
         self.assertEqual(response["args"]["--ctx-size"], "8192")
+        self.assertEqual(response["args"]["--cache-ram"], "0")
         self.assertEqual(response["args"]["--spec-type"], "draft-mtp")
         self.assertEqual(response["args"]["--timeout"], "1200")
         self.assertEqual(response["env"]["LLAMA_MOE_PROTECTED_SLOTS"], "23")

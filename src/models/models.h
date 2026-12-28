@@ -1106,6 +1106,35 @@ struct llama_model_dflash : public llama_model_base {
 };
 
 
+struct llama_model_hy_v4_flash : public llama_model_base {
+    using llama_model_base::llama_model_base;
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    float hc_eps, hc_magnitude;
+    uint32_t kpool, pad_id;
+    std::vector<uint64_t> multipliers, offsets, buckets;
+    std::vector<int32_t> token_map;
+    std::unique_ptr<llama_ssd_rows> ple_reader;
+    ggml_tensor * hc_head_fn    = nullptr;
+    ggml_tensor * hc_head_scale = nullptr;
+    ggml_tensor * hc_head_base  = nullptr;
+
+    struct inputs;
+    struct graph : public llm_graph_context {
+        const llama_model_hy_v4_flash & model;
+        llm_graph_input_attn_kv_iswa * attn;
+        inputs * inp;
+
+        graph(const llama_model_hy_v4_flash & model, const llm_graph_params & params);
+        ggml_tensor * build_engram(ggml_tensor * x, ggml_tensor * rows, int il) const;
+        ggml_tensor * build_attention(ggml_tensor * x, ggml_tensor * pos, int il);
+        ggml_tensor * build_pool_mask(ggml_tensor * keys, ggml_tensor * x, ggml_tensor * qr, ggml_tensor * pos, int il);
+        ggml_tensor * build_latent_moe(ggml_tensor * x, int il);
+    };
+};
+
 struct llama_model_nemochonk : public llama_model_base {
     using llama_model_base::llama_model_base;
     std::array<uint32_t, LLAMA_MAX_LAYERS> n_ff_exp_arr{};

@@ -5315,6 +5315,29 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 }
 
+static void test_hy_flash_template() {
+    const std::string source =
+        "{%- set HYTK = ':opensource' %}"
+        "{%- set start = '<｜hy_start{}｜>'.format(HYTK) %}"
+        "{%- set think = '<think{}>'.format(HYTK) %}"
+        "{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' %}{%- endif %}"
+        "{%- for m in messages %}{{ start ~ m.role ~ m.content }}{% endfor %}"
+        "{%- if add_generation_prompt %}{{ think ~ reasoning_effort }}{% endif %}";
+    auto tmpls = common_chat_templates_init(nullptr, source);
+    common_chat_templates_inputs inputs;
+    inputs.messages = {message_user};
+    inputs.enable_thinking = false;
+    auto prompt = common_chat_templates_apply(tmpls.get(), inputs).prompt;
+    if (prompt.find("<｜hy_start:opensource｜>user") == std::string::npos ||
+        prompt.find("<think:opensource>no_think") == std::string::npos) {
+        throw std::runtime_error("HY Flash chat markers or thinking mode changed");
+    }
+    inputs.chat_template_kwargs["reasoning_effort"] = "\"high\"";
+    if (common_chat_templates_apply(tmpls.get(), inputs).prompt.find("<think:opensource>high") == std::string::npos) {
+        throw std::runtime_error("HY Flash ignored explicit reasoning_effort");
+    }
+}
+
 static void test_template_generation_prompt() {
     common_chat_msg system_msg;
     system_msg.role = "system";
@@ -5649,6 +5672,7 @@ int main(int argc, char ** argv) {
         test_tools_oaicompat_json_conversion();
         test_convert_responses_to_chatcmpl();
         test_developer_role_to_system_workaround();
+        test_hy_flash_template();
         test_template_generation_prompt();
         test_template_output_peg_parsers(detailed_debug);
         std::cout << "\n[chat] All tests passed!" << '\n';

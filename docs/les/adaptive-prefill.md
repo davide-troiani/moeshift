@@ -11,25 +11,33 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | Setting | Default | Effect |
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
-| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
+| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next, HY Flash and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
 | `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 reuses the allocation for decode windows. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
-The presets use window 12 and prefetch depth 3. See
+The examples use window 12 (16 for HY Flash) and prefetch depth 3. See
 [protected decode cache](protected-decode-cache.md) for per-model slot counts.
 
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
-limit. With SSD streaming, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
+limit. With SSD streaming, HY Flash, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
 when the request sets `cache_prompt` to `false`. This avoids rereading experts
 for short batches at the user boundary and the end of the prompt. Different
 batch boundaries can change numerical rounding and the generated text, even
 at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
-for Qwen4, 512 for Flash Next and NemoChonk, and 128 for Inkling 2 Mini.
+for Qwen4, 512 for Flash Next, HY Flash and NemoChonk, and 128 for Inkling 2 Mini.
+
+[HY4.1 Flash IQ2_XXS](../../configs/hy4.1-flash.json) uses 41 packed
+layers with mixed gate, up and down quantizations. The two 1,215 MiB
+buffers alternate on batches of at least 1,024 tokens. The first read
+overlaps the dense layer. Metal builds compact tiles for 16 routes, clamps
+SwiGLU in place and combines the outputs with one weighted reduction.
+For a multiple of 256 key groups, Metal also combines the 16 indexer
+score planes and the causal group mask in one pass.
 
 NemoChonk Nano sizes each of its two prefill buffers for the largest of the
 28 routed layers. Each buffer holds 1,632 MiB for MXFP4_MOE or 1,320 MiB

@@ -28,9 +28,9 @@ private:
         if (!dec_enabled || il < 0 || il >= (int) layer_c.size()) return 0;
         const char * unified = std::getenv("LLAMA_MOE_PREFETCH_UNIFIED");
         const bool protected_cache = llm_arch_supports_les(model.arch) &&
-            std::getenv("LLAMA_LES_DECODE_BANK") && layer_c[il] == 12 && k_pf == 3 &&
+            std::getenv("LLAMA_LES_DECODE_BANK") && layer_c[il] == (model.arch == LLM_ARCH_HY_V4_FLASH ? 16 : 12) && k_pf == 3 &&
             !(unified && *unified == '0');
-        const int maximum = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024})) - 15;
+        const int maximum = int(std::min<int64_t>({prefill_cap, model.hparams.n_expert, 1024})) - layer_c[il] - k_pf;
         return layer_c[il] + k_pf + (protected_cache ? les_protected_slots(maximum) : 0);
     }
     int64_t slots_for(const LLM_TN_IMPL & name) const {

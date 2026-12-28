@@ -606,7 +606,7 @@ void llama_context::sched_reserve() {
 
     // A generation worker returns one row per sequence. Grow on an
     // explicit request for more outputs instead of preallocating all logits.
-    const bool compact_logits = (moe_slots && model.arch == LLM_ARCH_NEMOCHONK) ||
+    const bool compact_logits = (moe_slots && llm_arch_has_latent_moe(model.arch)) ||
         ((moe_slots || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && model.arch == LLM_ARCH_QWEN4EXP &&
             model.hparams.n_embd == 2048 && model.hparams.n_expert == 256);
     const uint32_t pp_outputs = compact_logits && !cparams.embeddings ? n_seqs : n_tokens;
@@ -1444,7 +1444,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
             ggml_backend_sched_reset(sched.get());
             gf_res_prev->reset();
-            defer_decode = decode && (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_NEMOCHONK);
+            defer_decode = decode && (model.arch == LLM_ARCH_QWEN4EXP || llm_arch_has_latent_moe(model.arch));
             if (!defer_decode) {
                 moe_slots->set_adaptive_phase(decode);
             }
@@ -1543,8 +1543,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    // Overlap the first packed read with Nano's three initial dense layers.
-    if (moe_slots && model.arch == LLM_ARCH_NEMOCHONK && ubatch.n_tokens > 1) {
+    // Overlap the first packed read with the initial dense layers.
+    if (moe_slots && llm_arch_has_latent_moe(model.arch) && ubatch.n_tokens > 1) {
         ggml_backend_sched_synchronize(sched.get());
         moe_slots->start_prefill(ubatch.n_tokens);
     }
@@ -2548,7 +2548,7 @@ uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
             model.hparams.n_expert == 256 && model.hparams.n_expert_used == 8) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
-    if (model.arch == LLM_ARCH_INKLING2_LOOP || model.arch == LLM_ARCH_NEMOCHONK) {
+    if (model.arch == LLM_ARCH_INKLING2_LOOP || llm_arch_has_latent_moe(model.arch)) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {

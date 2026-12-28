@@ -590,7 +590,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (self_k_idxs && self_k_idxs->buffer) {
         mctx->get_base()->set_input_k_idxs(self_k_idxs, ubatch);
-        mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
+        if (self_v_idxs->buffer) mctx->get_base()->set_input_v_idxs(self_v_idxs, ubatch);
 
         mctx->get_base()->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
     }
@@ -598,7 +598,7 @@ void llm_graph_input_attn_kv_iswa::set_input(const llama_ubatch * ubatch) {
     // swa tensors may not be allocated if there are no SWA attention layers
     if (self_k_idxs_swa && self_k_idxs_swa->buffer) {
         mctx->get_swa()->set_input_k_idxs(self_k_idxs_swa, ubatch);
-        mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
+        if (self_v_idxs_swa->buffer) mctx->get_swa()->set_input_v_idxs(self_v_idxs_swa, ubatch);
 
         mctx->get_swa()->set_input_kq_mask(self_kq_mask_swa, ubatch, cparams.causal_attn);
     }
@@ -1105,7 +1105,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
-    if (arch == LLM_ARCH_NEMOCHONK && moe_slots && w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
+    if (llm_arch_has_latent_moe(arch) && moe_slots && w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
         ggml_is_matrix(w) && ggml_is_contiguous(w) && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
         cur->ne[1] >= 2048 && cur->ne[1] <= 8192 && w->ne[1] >= 1536 && w->ne[1] <= 12288 &&
         w->ne[0] >= 1536 && w->ne[0] <= 12288 && w->ne[0]*w->ne[1] <= 12288*3072) {
@@ -1148,7 +1148,8 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
     if (moe_slots && ids->ne[1] >= 64 && w->ne[2] == hparams.n_expert &&
             ((arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_expert == 256 && ids->ne[0] == 8) ||
-             (arch == LLM_ARCH_NEMOCHONK && hparams.n_expert == 512 && ids->ne[0] == 10))) {
+             (arch == LLM_ARCH_NEMOCHONK && hparams.n_expert == 512 && ids->ne[0] == 10) ||
+             (arch == LLM_ARCH_HY_V4_FLASH && hparams.n_expert == 512 && ids->ne[0] == 16))) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
     }
     for (const auto & lora : *loras) {
@@ -1545,7 +1546,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * down_exps_s) const {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
-    if (moe_slots && ((arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048) ||
+    const bool hy = arch == LLM_ARCH_HY_V4_FLASH && n_embd == 1536 && n_expert == 512 && n_expert_used == 16;
+    if (moe_slots && (hy || (arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048) ||
                       (arch == LLM_ARCH_NEMOCHONK && n_expert == 512 && n_embd == 768))) {
         up_exps      = moe_slots->packed_weight(up_exps);
         down_exps    = moe_slots->packed_weight(down_exps);
@@ -1687,7 +1689,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const bool nano = arch == LLM_ARCH_NEMOCHONK && n_embd == 768 && n_expert == 512 && n_expert_used == 10;
     const bool late_weights = moe_slots && moe_decode_phase && les_parallel_ffn &&
         ((arch == LLM_ARCH_QWEN4EXP && n_tokens <= 3 && n_embd == 2048 && n_expert == 256 && n_expert_used == 8) ||
-         (nano && n_tokens == 1));
+         ((nano || hy) && n_tokens == 1));
     if (!late_weights) ggml_build_forward_expand(gf, weights);
 
     ggml_tensor * selected_experts_mm = selected_experts;
@@ -1746,7 +1748,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     auto reduce_experts = [&](ggml_tensor * experts, ggml_tensor * late = nullptr) -> ggml_tensor * {
         if (weight_before_ffn || !moe_slots || n_expert_used != hparams.n_expert_used ||
-                (!nano && !(arch == LLM_ARCH_QWEN4EXP && n_embd == 2048 && n_expert == 256 && n_expert_used == 8)) ||
+                (!nano && !hy && !(arch == LLM_ARCH_QWEN4EXP && n_embd == 2048 && n_expert == 256 && n_expert_used == 8)) ||
                 experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights)) {
             return nullptr;
@@ -1775,6 +1777,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         return out;
     };
 
+    auto swiglu = [&](ggml_tensor * gate, ggml_tensor * up) {
+        if (arch == LLM_ARCH_HY_V4_FLASH) {
+            // HY clamps the gate before SiLU, and only on routed experts.
+            const float limit = hparams.swiglu_clamp_exp[il];
+            if (moe_slots && limit == 10.0f && gate->ne[0] == 1536 && gate->type == GGML_TYPE_F32 &&
+                up->type == GGML_TYPE_F32 && ggml_is_contiguous(gate) && ggml_is_contiguous(up)) {
+                auto * hidden = ggml_custom_inplace(ctx0, gate, &up, 1, [](ggml_tensor * dst, int, int, void *) {
+                    auto * g = (float *) dst->data;
+                    const auto * u = (const float *) dst->src[1]->data;
+                    for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+                        const float x = std::min(g[i], 10.0f);
+                        g[i] = x/(1.0f + std::exp(-x))*std::clamp(u[i], -10.0f, 10.0f);
+                    }
+                }, 1, nullptr);
+                hidden->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_SWIGLU;
+                return hidden;
+            }
+            gate = ggml_clamp(ctx0, gate, -INFINITY, limit);
+            up = ggml_clamp(ctx0, up, -limit, limit);
+        }
+        return ggml_swiglu_split(ctx0, gate, up);
+    };
     const bool split_swiglu = !gate_up_exps && gate_exps && up_exps &&
         !up_exps_b && !gate_exps_b && !up_exps_s && !gate_exps_s && !down_exps_s;
     const bool split_situ = arch == LLM_ARCH_INKLING2_LOOP && type_op == LLM_FFN_SITU &&
@@ -1791,7 +1815,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     selected_experts_mm->op == GGML_OP_MAP_CUSTOM2);
         selected_experts_mm->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
         if ((arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048 && hparams.n_expert_used == 8) ||
-            (split_relu_sqr && n_expert == 512 && n_expert_used == 10)) {
+            hy || (split_relu_sqr && n_expert == 512 && n_expert_used == 10)) {
             selected_experts_mm->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
         }
         auto * scale_up = expert_scales(up_exps_s);
@@ -1821,7 +1845,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 } else {
                     auto * gate = matmul(gate_exps, cur);
                     cb(gate, ready == GGML_MOE_PHASE_RESIDENT ? "ffn_moe_ready_gate" : "ffn_moe_late_gate", il);
-                    hidden = ggml_swiglu_split(ctx0, gate, up);
+                    hidden = swiglu(gate, up);
                 }
             }
             auto * down = matmul(down_exps, hidden);
@@ -1955,7 +1979,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (has_gate) {
-                cur = ggml_swiglu_split(ctx0, cur, up);
+                cur = swiglu(cur, up);
                 cb(cur, "ffn_moe_swiglu", il);
             } else {
                 cur = ggml_silu(ctx0, cur);
@@ -2608,7 +2632,7 @@ ggml_tensor * llm_graph_context::build_top_k_mask(ggml_tensor * kq_mask, ggml_te
     // prepare zero-filled tensor with rows of size 1: [1, n_top_k, n_batch, n_stream]
     // this will be our source of zero values for unmasking top k mask elements
     ggml_tensor * zeros;
-    if (arch == LLM_ARCH_NEMOCHONK && moe_slots && n_tokens >= 64) {
+    if (llm_arch_has_latent_moe(arch) && moe_slots && n_tokens >= 64) {
         auto * flat = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, top_k_3d->ne[0], top_k_3d->ne[1]*top_k_3d->ne[2]);
         zeros = ggml_reshape_4d(ctx0, ggml_fill(ctx0, flat, 0.0f), 1, top_k_3d->ne[0], top_k_3d->ne[1], top_k_3d->ne[2]);
     } else {

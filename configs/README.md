@@ -36,7 +36,7 @@ expert banks, growing KV buffers or the GPU keepalive.
 
 Both kinds of model configurations can coexist under `models`. Existing SSD model configurations need
 no migration. Architecture comes from the GGUF, not the alias: `moe-experts`
-requires `qwen4exp`, `qwen35moe`, `inkling2_loop` or `nemochonk` and a matching manifest. Invalid experts cause
+requires `qwen4exp`, `qwen35moe`, `inkling2_loop`, `nemochonk` or `hy_v4_flash` and a matching manifest. Invalid experts cause
 an error; the server never silently switches to ordinary loading.
 Qwen models may also use ordinary loading by omitting the expert settings.
 A full Qwen model may require substantially more memory than its SSD model configuration.
@@ -44,6 +44,28 @@ A full Qwen model may require substantially more memory than its SSD model confi
 See [architectures and verification status](../docs/supported-architectures.md).
 The wizard prepares experts for the three presets. Use the manual setup steps
 below to configure a model outside the wizard.
+
+## HY4.1 Flash
+
+Use [hy4.1-flash.json](hy4.1-flash.json) for text chat and completions.
+Keep these [ISTA-DASLab files](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF)
+in the same directory on SSD.
+
+- Set `model` to `Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf` (44.41 GB). Use this
+  file for extraction and verification in [manual setup](#manual-setup).
+  Set `moe-experts` to the resulting directory (37.24 GB).
+- Keep `Hy4.1-flash-Engram-BF16.gguf` (126.72 GB) under its original
+  filename. MoEShift reads the companion name from `hy_v4_flash.ple.file`
+  and caches up to 32 MiB of row data. This file is also required for
+  ordinary loading without prepared experts.
+
+Allow about 209 GB in total. The example uses an 8,192-token context,
+F16 latent cache, a 6,144-token prefill limit and 512 prefill slots.
+Reducing `prefill-max-tokens` lowers temporary memory use and may require
+extra passes over the experts. Context shifting is disabled for this model.
+For direct replies, set `enable_thinking` to `false` in `chat_template_kwargs`.
+An explicit `chat_template_kwargs.reasoning_effort` (`high` or `no_think`)
+takes precedence.
 
 ## Mistral 5 Nano Preview
 
@@ -193,8 +215,8 @@ before the first SSE chunk (including prompt processing) and during later pauses
 without data. A stream that keeps sending data can run longer than the timeout. Clients may have shorter timeouts
 of their own. The separate model-loading deadline remains 600 seconds.
 
-The SSD presets use a 12-slot decode window and prediction depth 3.
-Positive protected slots require that combination with prefetch enabled.
+Protected slots require prefetch enabled at depth 3 and a 12-slot decode
+window, or a 16-slot window for HY Flash.
 The policy scores actual router demand with a 32-step half-life.
 
 | Setting | Default and purpose |
@@ -208,14 +230,14 @@ The policy scores actual router demand with a 32-step half-life.
 | `args.ctx-size`, `args.ctx-checkpoints` | `65536` tokens; `1` checkpoint |
 | `args.threads` | `8` CPU threads for Qwen4 and Inkling, `10` for Flash Next |
 | `args.prefill-max-tokens` | `3072` tokens per prefill microbatch |
-| `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
+| `args.moe-prefill-bank`, `args.moe-decode-bank` | `256` for Qwen4, `512` for Flash Next, HY Flash and NemoChonk and `128` for Inkling. Larger prefill banks use more RAM. All presets retain `0` shared slots during decode. |
 | `args.n-gpu-layers`, `args.flash-attn` | `99`, `on`; expert execution requires Metal |
 | `args.cache-type-k`, `args.cache-type-v` | `q8_0` KV quantization; the Qwen4Exp indexer stores keys only |
 | `args.no-mmap` | `false` for Qwen4 to enable [selective weight mapping](#selective-weight-mapping) on Apple Silicon; `true` to disable mapping. |
-| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer |
-| `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4 and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
+| `env.LLAMA_MOE_DECODE_WINDOW` | `12` decode slots per layer, `16` for HY Flash |
+| `env.LLAMA_MOE_PROTECTED_SLOTS` | `6` extra slots for Qwen4, HY Flash, NemoChonk and Inkling, `24` for Flash Next. [Packed Qwen4](../docs/les/protected-decode-cache.md#slot-ownership) also assigns four base slots to the protected tier when enabled. Larger values use more RAM and can reduce SSD reads. Set to `0` to disable the protected tier. |
 | `env.LLAMA_MOE_LOOKAHEAD_PREFETCH` | `1`; enable predictive expert reads |
-| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots. NemoChonk uses demand reads (`0`). Other presets read up to `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |
+| `env.LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH`, `env.LLAMA_MOE_PREFETCH_READ` | Reserve `3` prefetch slots. HY Flash and NemoChonk use demand reads (`0`). Other presets read up to `2` experts. [Qwen4-35B-A3B](../docs/les/protected-decode-cache.md#slot-ownership) ranks eight candidates and skips cache hits. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1`; overlap prefill reads with computation |
 | `env.LLAMA_GPU_KEEPALIVE` | `1`; keep the GPU active while the worker exists; `0` disables it |
 | `env.LLAMA_MOE_QUIET` | `1` suppress expert diagnostics; `0` enables them. |
@@ -237,7 +259,7 @@ An invalid user configuration can be reconfigured interactively. MoEShift report
 With `"no-mmap": false` the worker maps the token embedding, output weights and
 compatible Metal vision projector read-only from the GGUF files.
 On Qwen4-35B-A3B, Metal can release the mapped projector until the first
-image arrives. For streamed Qwen4-35B-A3B and NemoChonk the mapping also
+image arrives. For streamed Qwen4-35B-A3B, HY Flash and NemoChonk the mapping also
 includes other eligible CPU and Metal weights of at least 256 KiB. The
 worker avoids copying those tensors into private memory. macOS can reclaim clean file-backed pages and read them
 again as needed. The expert slots and KV cache still use runtime buffers.

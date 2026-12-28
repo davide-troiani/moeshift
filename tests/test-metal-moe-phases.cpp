@@ -156,20 +156,21 @@ static void test_qwen4_slots(ggml_backend_t backend) {
     ggml_free(ctx);
 }
 
+template<int used = 8>
 static void test_expert_projection(ggml_backend_t backend, ggml_type type, int k, int m) {
     ggml_context_ptr ctx(ggml_init({1024*1024, nullptr, true}));
-    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 8, 1);
+    auto * ids = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, used, 1);
     auto * mapped = ggml_map_custom1(ctx.get(), ids,
         [](ggml_tensor * dst, const ggml_tensor * src, int, int, void *) {
-            for (int j = 0; j < 8; ++j) {
+            for (int j = 0; j < used; ++j) {
                 int slot = ((const int32_t *) src->data)[j];
                 ((int32_t *) dst->data)[j] = j % 2 ? -slot - 1 : slot;
             }
         }, 1, nullptr);
     mapped->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
     mapped->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
-    auto * weights = ggml_new_tensor_3d(ctx.get(), type, k, m, 8);
-    auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, k == 512 || k == 4096 ? 8 : 1, 1);
+    auto * weights = ggml_new_tensor_3d(ctx.get(), type, k, m, used);
+    auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, k, k == 512 || k == 4096 || used == 16 ? used : 1, 1);
     auto * ready = ggml_mul_mat_id(ctx.get(), weights, input, mapped);
     auto * late = ggml_mul_mat_id(ctx.get(), weights, input, mapped);
     ready->op_params[GGML_MOE_PHASE_PARAM] = GGML_MOE_PHASE_RESIDENT;
@@ -181,8 +182,8 @@ static void test_expert_projection(ggml_backend_t backend, ggml_type type, int k
     ggml_build_forward_expand(graph, plain);
     ggml_tensor * mix = nullptr;
     ggml_tensor * ref = nullptr;
-    auto * probs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
-    if (m == 2048) {
+    auto * probs = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, used);
+    if (m == 2048 || m == 1536) {
         ggml_tensor * split[] = {ready, probs, late};
         ggml_tensor * joined[] = {plain, probs};
         mix = ggml_custom_4d(ctx.get(), GGML_TYPE_F32, m, 1, 1, 1, split, 3, nullptr, 1, nullptr);
@@ -201,10 +202,14 @@ static void test_expert_projection(ggml_backend_t backend, ggml_type type, int k
         if (type == GGML_TYPE_MXFP4) bytes[i] = 120 + bytes[i]%8;
         else bytes[i+1] = 0x20;
     }
-    std::vector<float> x(ggml_nelements(input)), got(m*8), expected(m*8);
+    std::vector<float> x(ggml_nelements(input)), got(m*used), expected(m*used);
     for (size_t i = 0; i < x.size(); ++i) x[i] = std::sin(i*0.21f);
-    int32_t selected[] = {7, 5, 3, 1, 6, 4, 2, 0};
-    float scores[] = {0.01f, 0.15f, 0.07f, 0.19f, 0.09f, 0.10f, 0.21f, 0.18f};
+    int32_t selected[used];
+    float scores[used];
+    for (int j = 0; j < used; ++j) {
+        selected[j] = (7 + 5*j)%used;
+        scores[j] = (j+1)*0.01f;
+    }
     ggml_backend_tensor_set(probs, scores, 0, sizeof(scores));
     ggml_backend_tensor_set(ids, selected, 0, sizeof(selected));
     ggml_backend_tensor_set(weights, bytes.data(), 0, bytes.size());
@@ -356,6 +361,28 @@ static void test_nemo_prefill(ggml_backend_t backend) {
     tiled->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
     compare(ggml_mul_mat_id(ctx, table, x, routes), tiled, "Nemo tiled experts");
 
+    auto * hy_routes = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 16, nt);
+    auto * hy_tiles = ggml_mul_mat_id(ctx, table, x, hy_routes);
+    hy_tiles->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+    compare(ggml_mul_mat_id(ctx, table, x, hy_routes), hy_tiles, "HY tiled experts");
+
+    auto * hy_gate = ggml_scale(ctx, input(1536, nt), 200.0f);
+    auto * hy_up = ggml_scale(ctx, input(1536, nt), 200.0f);
+    auto * hy_ref = ggml_swiglu_split(ctx, ggml_clamp(ctx, hy_gate, -INFINITY, 10), ggml_clamp(ctx, hy_up, -10, 10));
+    auto * hy_act = ggml_custom_inplace(ctx, hy_gate, &hy_up, 1, nullptr, 1, nullptr);
+    hy_act->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_SWIGLU;
+    compare(hy_ref, hy_act, "HY clamped SwiGLU");
+
+    auto * hy_scores = input(256, nt, 16);
+    auto * hy_weights = input(16, 1, nt);
+    auto * hy_mask = input(256, nt);
+    auto * hy_heads = ggml_cont(ctx, ggml_permute(ctx, hy_scores, 1, 2, 0, 3));
+    auto * hy_sum = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_relu(ctx, hy_heads), hy_weights));
+    ggml_tensor * hy_parts[] = {hy_scores, hy_weights, hy_mask};
+    auto * hy_index = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, nt, 1, 1, hy_parts, 3, nullptr, 1, nullptr);
+    hy_index->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_INDEX16;
+    compare(ggml_add(ctx, ggml_reshape_2d(ctx, hy_sum, 256, nt), hy_mask), hy_index, "HY indexer");
+
     auto * scores = input(256, nt, 4);
     auto * weights = input(4, nt);
     auto * heads = ggml_cont(ctx, ggml_permute(ctx, scores, 2, 1, 0, 3));
@@ -442,6 +469,9 @@ static void test_nemo_prefill(ggml_backend_t backend) {
             ggml_backend_tensor_set(t, bytes.data(), 0, bytes.size());
         }
     }
+    int32_t hy_ids[16*nt];
+    for (int i = 0; i < 16*nt; ++i) hy_ids[i] = i%16 == 0 ? 511 : (i*37)%511;
+    ggml_backend_tensor_set(hy_routes, hy_ids, 0, sizeof(hy_ids));
     int32_t ids[10*nt];
     for (int i = 0; i < 10*nt; ++i) ids[i] = i%10 == 0 ? 511 : (i*37)%511;
     ggml_backend_tensor_set(routes, ids, 0, sizeof(ids));
@@ -521,6 +551,10 @@ int main() {
     }
     test_decode_router<256, 8>(backend);
     test_decode_router<512, 10>(backend);
+    test_decode_router<512, 16>(backend);
+    for (auto type : {GGML_TYPE_Q1_0, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS}) {
+        test_expert_projection<16>(backend, type, 1536, 1536);
+    }
     test_nemo_prefill(backend);
     for (int k : {768, 1536, 3072, 4096}) test_qwen4_projection(backend, GGML_TYPE_Q8_0, k, 3072);
     test_qwen4_slot_storage(backend);

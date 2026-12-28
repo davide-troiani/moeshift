@@ -181,6 +181,14 @@ int main(int argc, char ** argv) {
         const auto key = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
         const auto arch = key >= 0 && gguf_get_kv_type(metadata.get(), key) == GGUF_TYPE_STRING
             ? llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) : LLM_ARCH_UNKNOWN;
+        const char * protected_slots = std::getenv("LLAMA_MOE_PROTECTED_SLOTS");
+        const char * window = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+        if (streaming_experts && protected_slots && std::string(protected_slots) != "0" && window &&
+                std::string(window) != (arch == LLM_ARCH_HY_V4_FLASH ? "16" : "12")) {
+            std::cerr << "moeshift: protected cache requires decode window "
+                      << (arch == LLM_ARCH_HY_V4_FLASH ? 16 : 12) << " for " << llm_arch_name(arch) << "\n";
+            return 1;
+        }
         if (streaming_experts && arch == LLM_ARCH_QWEN4EXP &&
                 params.les_prefill_bank == 256 && params.les_decode_bank == 0) {
             const auto matches = [&](const char * name, uint32_t expected) {
@@ -204,7 +212,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if (streaming_experts && !llm_arch_supports_les(arch)) {
-            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe, inkling2_loop or nemochonk GGUF model\n";
+            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe, inkling2_loop, nemochonk or hy_v4_flash GGUF model\n";
             return 1;
         }
     }

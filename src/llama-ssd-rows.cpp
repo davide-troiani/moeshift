@@ -140,9 +140,9 @@ llama_ssd_rows::llama_ssd_rows(int fd, uint64_t offset, ggml_type type, int64_t 
     p.decode = ggml_get_type_traits(type)->to_float;
     if (!p.decode && type != GGML_TYPE_F32) throw std::invalid_argument("unsupported PLE SSD type");
     p.offset = offset; p.end = offset + uint64_t(rows)*p.row_bytes; p.file_size = st.st_size;
-    // Qwen4 hashes each head into a separate part of the BF16 table.
+    // Qwen4 and HY Flash hash each head into a separate part of the BF16 table.
     // Neighbouring rows rarely share a request, so cache just the selected row.
-    if (type == GGML_TYPE_BF16 && columns == 128) {
+    if (type == GGML_TYPE_BF16 && (columns == 128 || columns == 96)) {
         p.page_size = p.row_bytes;
         p.page_origin = offset;
     }

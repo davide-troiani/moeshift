@@ -287,6 +287,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_qwen35(params);
         case LLM_ARCH_QWEN35MOE:
             return new llama_model_qwen35moe(params);
+        case LLM_ARCH_HY_V4_FLASH:
+            return new llama_model_hy_v4_flash(params);
         case LLM_ARCH_NEMOCHONK:
             return new llama_model_nemochonk(params);
         case LLM_ARCH_QWEN4EXP:
@@ -1231,7 +1233,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     if (pimpl->moe_experts) {
         if (!llm_arch_supports_les(arch)) {
-            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop or nemochonk");
+            throw std::runtime_error("MoE experts requires qwen4exp, qwen35moe, inkling2_loop, nemochonk or hy_v4_flash");
         }
         if (pimpl->moe_experts->expert_count() != (int32_t) hparams.n_expert ||
             pimpl->moe_experts->expert_used_count() != (int32_t) hparams.n_expert_used) {
@@ -1297,11 +1299,11 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool use_mmap_buffer = true;
     // Capture the request before the streaming loader disables whole-shard mmap and prefetch.
-    const bool map_streamed_weights = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK) &&
+    const bool map_streamed_weights = (arch == LLM_ARCH_QWEN4EXP || llm_arch_has_latent_moe(arch)) &&
         moe_slot_bank_enabled() &&
         ml.use_mmap && !ml.files.empty() && !ml.no_alloc && !ml.check_tensors && !use_mlock;
 
-    const bool map_large_weights = map_streamed_weights && (arch == LLM_ARCH_NEMOCHONK ||
+    const bool map_large_weights = map_streamed_weights && (llm_arch_has_latent_moe(arch) ||
             (hparams.n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8));
 
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
@@ -2167,7 +2169,7 @@ int32_t llama_model::moe_experts_layer_count() const {
         return 0;
     }
     // Decode windows are indexed by graph layer, including gaps between routed layers.
-    return arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_NEMOCHONK
+    return arch == LLM_ARCH_INKLING2_LOOP || llm_arch_has_latent_moe(arch)
         ? hparams.n_layer : pimpl->moe_experts->layer_count();
 }
 
@@ -2807,6 +2809,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_LLAMA_EMBED:
         case LLM_ARCH_MAINCODER:
         case LLM_ARCH_GLM_DSA:
+        case LLM_ARCH_HY_V4_FLASH:
             return LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2

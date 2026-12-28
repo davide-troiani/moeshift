@@ -11593,6 +11593,25 @@ typedef decltype(kernel_nemo_write<float>) nemo_write_f32_t;
 template [[host_name("kernel_nemo_write")]]     kernel nemo_write_t kernel_nemo_write<half>;
 template [[host_name("kernel_nemo_write_f32")]] kernel nemo_write_f32_t kernel_nemo_write<float>;
 
+kernel void kernel_hy_swiglu(
+        device float4 * dst, device const float4 * gate, device const float4 * up,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    const uint i = pos.y*size.x + pos.x;
+    const float4 g = min(gate[i], 10.0f);
+    dst[i] = (g / (1.0f + exp(-g))) * clamp(up[i], -10.0f, 10.0f);
+}
+
+kernel void kernel_hy_index16(
+        device float4 * dst, device const float4 * scores, device const float * weights, device const float4 * mask,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    const uint i = pos.y*size.x + pos.x;
+    const uint n = size.y*size.x;
+    float4 sum = 0;
+    FOR_UNROLL (ushort h = 0; h < 16; ++h) sum += max(scores[i + n*h], 0.0f)*weights[pos.y*16 + h];
+    dst[i] = sum + mask[i];
+}
+
 kernel void kernel_nemo_index4(
         device float4 * dst, device const float4 * scores, device const float4 * weights, device const half4 * mask,
         uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
@@ -12101,9 +12120,11 @@ kernel void kernel_moe_merge(
 
 typedef decltype(kernel_moe_sum<8, 512>) moe_sum_t;
 template [[host_name("kernel_qwen4_moe8")]] kernel moe_sum_t kernel_moe_sum<8, 512>;
+template [[host_name("kernel_hy_moe16")]]   kernel moe_sum_t kernel_moe_sum<16, 384>;
 template [[host_name("kernel_nemo_moe10")]] kernel moe_sum_t kernel_moe_sum<10, 192>;
 typedef decltype(kernel_moe_merge<8, 512>) moe_merge_t;
 template [[host_name("kernel_qwen4_merge8")]] kernel moe_merge_t kernel_moe_merge<8, 512>;
+template [[host_name("kernel_hy_merge16")]]   kernel moe_merge_t kernel_moe_merge<16, 384>;
 template [[host_name("kernel_nemo_merge10")]] kernel moe_merge_t kernel_moe_merge<10, 192>;
 
 // The injection weights can be the last four rows of a wider projection.

@@ -1196,8 +1196,9 @@ bool llama_kv_cache::ensure_capacity(uint32_t needed) {
 }
 
 bool llama_kv_cache::get_can_shift() const {
-    // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
-    if (model.arch == LLM_ARCH_STEP35) {
+    // Step35 uses per-layer RoPE dimensions. K-shift assumes a single global n_rot.
+    // HY Flash groups tokens by position and stores unrotated indexer data beside the keys.
+    if (model.arch == LLM_ARCH_STEP35 || model.arch == LLM_ARCH_HY_V4_FLASH) {
         return false;
     }
     if (hparams.n_pos_per_embd() > 1) {
@@ -2052,7 +2053,7 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
 
             if (has_cell_ext()) {
                 const llama_kv_cell_ext ext = cells.ext_get(i);
-                if (model.arch == LLM_ARCH_QWEN4EXP) io.write(&ext.tok, sizeof(ext.tok));
+                if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_HY_V4_FLASH) io.write(&ext.tok, sizeof(ext.tok));
                 io.write(&ext.x, sizeof(ext.x));
                 io.write(&ext.y, sizeof(ext.y));
             }
@@ -2191,7 +2192,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
-                if (model.arch == LLM_ARCH_QWEN4EXP) io.read(&ext.tok, sizeof(ext.tok));
+                if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_HY_V4_FLASH) io.read(&ext.tok, sizeof(ext.tok));
                 io.read(&ext.x, sizeof(ext.x));
                 io.read(&ext.y, sizeof(ext.y));
 
@@ -2289,7 +2290,7 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
 
             if (has_cell_ext()) {
                 llama_kv_cell_ext ext;
-                if (model.arch == LLM_ARCH_QWEN4EXP) io.read(&ext.tok, sizeof(ext.tok));
+                if (model.arch == LLM_ARCH_QWEN4EXP || model.arch == LLM_ARCH_HY_V4_FLASH) io.read(&ext.tok, sizeof(ext.tok));
                 io.read(&ext.x, sizeof(ext.x));
                 io.read(&ext.y, sizeof(ext.y));
                 cells.ext_set(i, ext);

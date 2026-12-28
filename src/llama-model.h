@@ -223,6 +223,23 @@ struct llama_layer_nextn {
 };
 
 struct llama_layer {
+    struct ggml_tensor * hc_attn_fn               = nullptr;
+    struct ggml_tensor * hc_attn_base             = nullptr;
+    struct ggml_tensor * hc_attn_scale            = nullptr;
+    struct ggml_tensor * hc_ffn_fn                = nullptr;
+    struct ggml_tensor * hc_ffn_base              = nullptr;
+    struct ggml_tensor * hc_ffn_scale             = nullptr;
+    struct ggml_tensor * indexer_compressor_ape   = nullptr;
+    struct ggml_tensor * indexer_compressor_gate  = nullptr;
+    struct ggml_tensor * indexer_compressor_value = nullptr;
+    struct ggml_tensor * indexer_compressor_norm  = nullptr;
+    struct ggml_tensor * engram_kv                = nullptr;
+    struct ggml_tensor * engram_kv_b              = nullptr;
+    struct ggml_tensor * engram_gate              = nullptr;
+    struct ggml_tensor * engram_lookup_norm       = nullptr;
+    struct ggml_tensor * engram_pre_gamma         = nullptr;
+    struct ggml_tensor * engram_hc_scale          = nullptr;
+
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
     struct ggml_tensor * hc_attn_up     = nullptr;

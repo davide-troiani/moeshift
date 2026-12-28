@@ -376,8 +376,11 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     n_fuse = ggml_metal_op_gated_delta_net(ctx, idx);
                     break;
                 }
-                if (kind == GGML_NEMO_INDEX4 || kind == GGML_NEMO_RELU_SQR || kind == GGML_NEMO_WRITE || kind == GGML_NEMO_CONV) {
-                    const char * name = kind == GGML_NEMO_INDEX4 ? "kernel_nemo_index4" :
+                if (kind == GGML_HY_INDEX16 || kind == GGML_HY_SWIGLU || kind == GGML_NEMO_INDEX4 ||
+                    kind == GGML_NEMO_RELU_SQR || kind == GGML_NEMO_WRITE || kind == GGML_NEMO_CONV) {
+                    const char * name = kind == GGML_HY_INDEX16 ? "kernel_hy_index16" :
+                                        kind == GGML_HY_SWIGLU ? "kernel_hy_swiglu" :
+                                        kind == GGML_NEMO_INDEX4 ? "kernel_nemo_index4" :
                                         kind == GGML_NEMO_CONV ? "kernel_nemo_conv" :
                                         kind == GGML_NEMO_WRITE ? (node->src[1]->type == GGML_TYPE_F32 ?
                                             "kernel_nemo_write_f32" : "kernel_nemo_write") : "kernel_nemo_relu_sqr";
@@ -406,6 +409,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                 const char * name = kind == GGML_QWEN4_CONV ? "kernel_qwen4_conv" :
                                     kind == GGML_QWEN4_STEP ? "kernel_qwen4_step" :
                                     kind == GGML_QWEN4_INJECT4 ? "kernel_qwen4_inject4" :
+                                    kind == GGML_QWEN4_MOE8 && node->ne[0] == 1536 ?
+                                        (node->src[2] ? "kernel_hy_merge16" : "kernel_hy_moe16") :
                                     kind == GGML_QWEN4_MOE8 && node->ne[0] == 768 ?
                                         (node->src[2] ? "kernel_nemo_merge10" : "kernel_nemo_moe10") :
                                     kind == GGML_QWEN4_MOE8 ? (node->src[2] ? "kernel_qwen4_merge8" : "kernel_qwen4_moe8") :
@@ -451,8 +456,8 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
                     if (kind == GGML_QWEN4_MOE8 && node->src[2]) {
                         ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(node->src[2]), 3);
                     }
-                    if (kind == GGML_QWEN4_MOE8 && node->ne[0] == 768)
-                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 3, node->ne[1], 1, 64, 1, 1);
+                    if (kind == GGML_QWEN4_MOE8 && node->ne[0] != 2048)
+                        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, node->ne[0]/256, node->ne[1], 1, 64, 1, 1);
                     else
                         ggml_metal_encoder_dispatch_threadgroups(ctx->enc, 4, node->ne[1], 1, 128, 1, 1);
                 } else {
@@ -2635,7 +2640,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx, int mapped, bool relu
         const int n_tiles = mapped ? mapped : (ne21*ne20 + 31)/32 + ne02;
         const bool nemo_mapped = op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_ROUTED;
         const bool compact = (nemo_mapped || op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_QWEN4_TILES) &&
-                ((ne02 == 256 && ne20 == 8) || (ne02 == 512 && ne20 == 10)) &&
+                ((ne02 == 256 && ne20 == 8) || (ne02 == 512 && (ne20 == 10 || ne20 == 16))) &&
                 ne21 >= 64 && ne21 <= 32768 && ggml_is_contiguous(op->src[2]);
         // extra buffers for intermediate id mapping
         ggml_metal_buffer_id bid_tpe = bid_dst;

@@ -25,8 +25,8 @@ and power consumption while the model worker exists.
 
 `tools/server/gpu-keepalive.mm` runs a small compute kernel on a separate Metal
 queue and a 512-byte buffer. It does not access model tensors. Each command uses
-one 32-thread threadgroup. The Qwen4-35B-A3B IQ3_XXS streaming profile with
-256 prefill slots, zero shared decode slots and MTP off uses 50,000 FMA
+one 32-thread threadgroup. The Qwen4-35B-A3B IQ3_XXS and MiniCPM-o 5.5 Q8_0 streaming profiles with
+256 prefill slots, zero shared decode slots and MTP off use 50,000 FMA
 iterations per command to reduce contention with short decode operations.
 Other profiles retain 500,000 iterations. The CPU waits for completion.
 

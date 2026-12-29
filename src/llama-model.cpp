@@ -1299,7 +1299,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     const bool use_mmap_buffer = true;
     // Capture the request before the streaming loader disables whole-shard mmap and prefetch.
-    const bool map_streamed_weights = (arch == LLM_ARCH_QWEN4EXP || llm_arch_has_latent_moe(arch)) &&
+    const bool map_streamed_weights =
+        (arch == LLM_ARCH_QWEN4EXP || llm_is_qwen35moe_35b(arch, hparams) || llm_arch_has_latent_moe(arch)) &&
         moe_slot_bank_enabled() &&
         ml.use_mmap && !ml.files.empty() && !ml.no_alloc && !ml.check_tensors && !use_mlock;
 

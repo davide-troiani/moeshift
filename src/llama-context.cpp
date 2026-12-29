@@ -606,7 +606,8 @@ void llama_context::sched_reserve() {
 
     // A generation worker returns one row per sequence. Grow on an
     // explicit request for more outputs instead of preallocating all logits.
-    const bool compact_logits = (moe_slots && llm_arch_has_latent_moe(model.arch)) ||
+    const bool compact_logits = (moe_slots && (llm_arch_has_latent_moe(model.arch) ||
+            llm_is_qwen35moe_35b(model.arch, model.hparams))) ||
         ((moe_slots || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) && model.arch == LLM_ARCH_QWEN4EXP &&
             model.hparams.n_embd == 2048 && model.hparams.n_expert == 256);
     const uint32_t pp_outputs = compact_logits && !cparams.embeddings ? n_seqs : n_tokens;
@@ -1444,7 +1445,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
             ggml_backend_sched_reset(sched.get());
             gf_res_prev->reset();
-            defer_decode = decode && (model.arch == LLM_ARCH_QWEN4EXP || llm_arch_has_latent_moe(model.arch));
+            defer_decode = decode && (model.arch == LLM_ARCH_QWEN4EXP || llm_arch_has_latent_moe(model.arch) ||
+                                      llm_is_qwen35moe_35b(model.arch, model.hparams));
             if (!defer_decode) {
                 moe_slots->set_adaptive_phase(decode);
             }
@@ -1544,7 +1546,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     // Overlap the first packed read with the initial dense layers.
-    if (moe_slots && llm_arch_has_latent_moe(model.arch) && ubatch.n_tokens > 1) {
+    if (moe_slots && ubatch.n_tokens > 1 &&
+            (llm_arch_has_latent_moe(model.arch) || llm_is_qwen35moe_35b(model.arch, model.hparams))) {
         ggml_backend_sched_synchronize(sched.get());
         moe_slots->start_prefill(ubatch.n_tokens);
     }
@@ -2541,14 +2544,11 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes(uint32_t n_tokens) const {
-    // Qwen4-35B uses batched projections and recurrence. A longer prompt
+    // Qwen 35B uses batched projections and recurrence. A longer prompt
     // grows the tensors, but the graph still has the same nodes per layer.
     // Keep the existing per-tensor allowance for the scheduler and both graphs.
-    if (model.arch == LLM_ARCH_QWEN4EXP && moe_slots && model.hparams.n_embd == 2048 &&
-            model.hparams.n_expert == 256 && model.hparams.n_expert_used == 8) {
-        return std::max<uint32_t>(1024u, 32u * model.n_tensors());
-    }
-    if (model.arch == LLM_ARCH_INKLING2_LOOP || llm_arch_has_latent_moe(model.arch)) {
+    if ((moe_slots && llm_is_qwen_moe_35b(model.arch, model.hparams)) ||
+            model.arch == LLM_ARCH_INKLING2_LOOP || llm_arch_has_latent_moe(model.arch)) {
         return std::max<uint32_t>(1024u, 32u * model.n_tensors());
     }
     if (model.arch == LLM_ARCH_QWEN3NEXT || model.arch == LLM_ARCH_KIMI_LINEAR || model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP) {

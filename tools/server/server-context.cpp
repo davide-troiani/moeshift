@@ -927,6 +927,7 @@ private:
         avoid_prefill_splits = !params_base.moe_experts.empty() &&
             llama_model_meta_val_str(model_tgt, "general.architecture", architecture, sizeof(architecture)) > 0 &&
             (std::string(architecture) == "inkling2_loop" || llm_arch_has_latent_moe(model_tgt->arch) ||
+             llm_is_qwen35moe_35b(model_tgt->arch, model_tgt->hparams) ||
              (std::string(architecture) == "qwen4exp" && llama_model_n_embd(model_tgt) == 2048 &&
               (llama_model_n_layer(model_tgt) == 40 || verify_qwen4) && llama_n_expert_used(ctx_tgt) == 8));
 

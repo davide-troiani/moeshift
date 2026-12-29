@@ -586,6 +586,17 @@ struct llama_meta_device_get_split_state_userdata {
 
 struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const struct ggml_tensor * tensor, void * userdata);
 
+inline bool llm_is_qwen35moe_35b(llm_arch arch, const llama_hparams & h) {
+    return arch == LLM_ARCH_QWEN35MOE && h.n_layer == 40 && !h.nextn_predict_layers &&
+           h.n_embd == 2048 && h.n_expert == 256 && h.n_expert_used == 8 && h.n_ff_exp == 512 &&
+           h.ssm_d_state == 128 && h.ssm_n_group == 16 && h.ssm_dt_rank == 32 && h.ssm_d_inner == 4096;
+}
+
+inline bool llm_is_qwen_moe_35b(llm_arch arch, const llama_hparams & h) {
+    return llm_is_qwen35moe_35b(arch, h) ||
+           (arch == LLM_ARCH_QWEN4EXP && h.n_embd == 2048 && h.n_expert == 256 && h.n_expert_used == 8);
+}
+
 struct llama_model {
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;

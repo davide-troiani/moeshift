@@ -17,7 +17,7 @@ localhost server.
 | GGUF architecture | Models | Model-specific graph |
 |---|---|---|
 | `qwen4exp` | Qwen4-35B-A3B, Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
-| `qwen35moe` | Legacy Qwen profiles | Hybrid attention with standard residual connections and RMS normalization |
+| `qwen35moe` | MiniCPM-o 5.5, Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
 | `nemochonk` | Mistral 5 Nano Preview | Gated DeltaProduct, sparse multi-query attention, static hyper-connections and latent MoE |
 | `hy_v4_flash` | HY4.1 Flash | Gated multi-head latent attention (MLA), pooled sparse and sliding-window attention, four residual streams, Engram and latent MoE |

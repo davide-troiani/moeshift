@@ -1105,13 +1105,14 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur,
           ggml_tensor * w_s) const {
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
-    if (llm_arch_has_latent_moe(arch) && moe_slots && w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
+    if (moe_slots && (llm_arch_has_latent_moe(arch) || llm_is_qwen35moe_35b(arch, hparams)) &&
+        w->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 &&
         ggml_is_matrix(w) && ggml_is_contiguous(w) && ggml_is_matrix(cur) && ggml_is_contiguous(cur) &&
         cur->ne[1] >= 2048 && cur->ne[1] <= 8192 && w->ne[1] >= 1536 && w->ne[1] <= 12288 &&
         w->ne[0] >= 1536 && w->ne[0] <= 12288 && w->ne[0]*w->ne[1] <= 12288*3072) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_PROJECT;
     } else if (moe_slots && cur->ne[1] >= 1024 && !moe_decode_phase &&
-            ((arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8) ||
+            (llm_is_qwen_moe_35b(arch, hparams) ||
              (arch == LLM_ARCH_NEMOCHONK && hparams.n_embd == 3072 && hparams.n_expert == 512 && hparams.n_expert_used == 10))) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
     } else if (arch == LLM_ARCH_HY_V4_FLASH && moe_slots && !moe_decode_phase && cur->ne[1] >= 1024 &&
@@ -1150,7 +1151,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * ids) const {
     ggml_tensor * res = ggml_mul_mat_id(ctx0, w, cur, ids);
     if (moe_slots && ids->ne[1] >= 64 && w->ne[2] == hparams.n_expert &&
-            ((arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_expert == 256 && ids->ne[0] == 8) ||
+            ((llm_is_qwen_moe_35b(arch, hparams) && ids->ne[0] == 8) ||
              (arch == LLM_ARCH_NEMOCHONK && hparams.n_expert == 512 && ids->ne[0] == 10) ||
              (arch == LLM_ARCH_HY_V4_FLASH && hparams.n_expert == 512 && ids->ne[0] == 16))) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
@@ -1550,7 +1551,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const bool hy = arch == LLM_ARCH_HY_V4_FLASH && n_embd == 1536 && n_expert == 512 && n_expert_used == 16;
-    if (moe_slots && (hy || (arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048) ||
+    const bool qwen = llm_is_qwen_moe_35b(arch, hparams) && n_embd == 2048 && n_expert == 256 && n_expert_used == 8;
+    if (moe_slots && (hy || qwen ||
                       (arch == LLM_ARCH_NEMOCHONK && n_expert == 512 && n_embd == 768))) {
         up_exps      = moe_slots->packed_weight(up_exps);
         down_exps    = moe_slots->packed_weight(down_exps);
@@ -1691,7 +1693,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     //call early so that topk-moe can be used
     const bool nano = arch == LLM_ARCH_NEMOCHONK && n_embd == 768 && n_expert == 512 && n_expert_used == 10;
     const bool late_weights = moe_slots && moe_decode_phase && les_parallel_ffn &&
-        ((arch == LLM_ARCH_QWEN4EXP && n_tokens <= 3 && n_embd == 2048 && n_expert == 256 && n_expert_used == 8) ||
+        ((qwen && n_tokens <= 3) ||
          ((nano || hy) && n_tokens == 1));
     if (!late_weights) ggml_build_forward_expand(gf, weights);
 
@@ -1751,7 +1753,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     auto reduce_experts = [&](ggml_tensor * experts, ggml_tensor * late = nullptr) -> ggml_tensor * {
         if (weight_before_ffn || !moe_slots || n_expert_used != hparams.n_expert_used ||
-                (!nano && !hy && !(arch == LLM_ARCH_QWEN4EXP && n_embd == 2048 && n_expert == 256 && n_expert_used == 8)) ||
+                (!nano && !hy && !qwen) ||
                 experts->type != GGML_TYPE_F32 || weights->type != GGML_TYPE_F32 ||
                 !ggml_is_contiguous(experts) || !ggml_is_contiguous(weights)) {
             return nullptr;
@@ -1817,8 +1819,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         GGML_ASSERT(selected_experts_mm->op == GGML_OP_MAP_CUSTOM1 ||
                     selected_experts_mm->op == GGML_OP_MAP_CUSTOM2);
         selected_experts_mm->op_params[GGML_MOE_SLOT_MARKER_PARAM] = GGML_MOE_SLOT_MARKER;
-        if ((arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && n_embd == 2048 && hparams.n_expert_used == 8) ||
-            hy || (split_relu_sqr && n_expert == 512 && n_expert_used == 10)) {
+        if (qwen || hy || (split_relu_sqr && n_expert == 512 && n_expert_used == 10)) {
             selected_experts_mm->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_MOE_PIPELINE;
         }
         auto * scale_up = expert_scales(up_exps_s);
@@ -2349,6 +2350,17 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il,
          ggml_tensor * relative_table,
          ggml_tensor * relative_pos) const {
+    const bool qwen_prefill = moe_slots && !moe_decode_phase && llm_is_qwen_moe_35b(arch, hparams) &&
+            q->ne[2] >= 256 && k->ne[3] == 1;
+    // Tiled Flash Attention dequantizes Q8_0 to half inside every query
+    // tile. Reuse those same values across all 16 heads in a large prefill.
+    if (qwen_prefill && cparams.flash_attn && kq_b == nullptr &&
+            k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+            k->ne[0] == 256 && k->ne[1] == 2 && ggml_are_same_shape(k, v)) {
+        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+    }
+
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -2398,8 +2410,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        if (arch == LLM_ARCH_QWEN4EXP && moe_slots && hparams.n_embd == 2048 &&
-                hparams.n_expert == 256 && hparams.n_expert_used == 8 && q->ne[1] >= 256 && !moe_decode_phase) {
+        if (qwen_prefill) {
             cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
         } else if (arch == LLM_ARCH_HY_V4_FLASH && moe_slots && q->ne[1] >= 256 && !moe_decode_phase) {
             cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_PREFILL;
@@ -3504,7 +3515,8 @@ void llm_graph_context::build_moe_lookahead(ggml_tensor * cur, const llama_layer
         if (next->ffn_exp_probs_b) {
             scores = ggml_add(ctx0, hparams.router_bias_on_logits ? scores : ggml_sigmoid(ctx0, scores), next->ffn_exp_probs_b);
         }
-        const int depth = std::min<int64_t>(moe_slots->lookahead_prefetch_depth(), scores->ne[0]);
+        const int depth = llm_is_qwen35moe_35b(arch, hparams) ? 8 :
+                std::min<int64_t>(moe_slots->lookahead_prefetch_depth(), scores->ne[0]);
         prediction = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, scores, depth));
         cb(prediction, "prefetch_topk", il);
         ggml_build_forward_expand(gf, prediction);

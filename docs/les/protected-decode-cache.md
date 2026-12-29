@@ -23,11 +23,11 @@ protected tier. The CLI override is `--moe-protected-slots N`.
 
 HY Flash uses **19 base slots** (16 decode + 3 prefetch) and **6 protected slots**
 per routed layer. Other models budget **15 base slots** (12 decode
-+ 3 prefetch). Qwen4, Inkling and NemoChonk add **6 extra slots**. Flash Next
++ 3 prefetch). Qwen4, MiniCPM-o, Inkling and NemoChonk add **6 extra slots**. Flash Next
 adds **24 extra slots**. Recent and protected are logical groups. Promotion
 and demotion change metadata without moving expert weights or tensor addresses.
 
-With a positive protected budget, packed Qwen4-35B-A3B IQ3_XXS reserves 11
+With a positive protected budget, packed Qwen4-35B-A3B IQ3_XXS and MiniCPM-o 5.5 Q8_0 reserve 11
 recent slots for eight routed experts and up to three pending reads. The
 remaining slots are protected. The six-slot setting therefore gives 11 recent
 and 10 protected slots, still 21 in total. After 16 demand updates, prefetch
@@ -54,11 +54,11 @@ lookahead ranks eight candidates for the next layer and skips cached experts
 before applying the read limit. This can increase SSD traffic without adding
 slots or changing the router's selection.
 
-On packed Qwen4-35B-A3B, HY Flash and NemoChonk, setting `LLAMA_MOE_PREFETCH_READ` to `0` skips the
+On packed Qwen4-35B-A3B, MiniCPM-o 5.5, HY Flash and NemoChonk, setting `LLAMA_MOE_PREFETCH_READ` to `0` skips the
 lookahead projection and loads experts on demand. Keep lookahead enabled
 with depth 3 to preserve the window layout. All base slots remain available.
 This trades advance reads for less GPU work and can help with a large protected
-cache. HY Flash and NemoChonk use zero in their examples. A smaller cache or a cold SSD may
+cache. HY Flash, MiniCPM-o and NemoChonk use zero in their examples. A smaller cache or a cold SSD may
 benefit from trying two reads.
 
 With the Inkling 2 Mini preset, 48 visits use 24 decode windows. Each block

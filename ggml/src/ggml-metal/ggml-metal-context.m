@@ -1086,7 +1086,9 @@ static int sme_columns(const struct ggml_tensor * op) {
     const bool compact = compact_sme(op);
     const int kind = op->op_params[GGML_MOE_PIPELINE_PARAM];
     if (kind != GGML_QWEN4_TILES && kind != GGML_NEMO_PROJECT && kind != GGML_HY_PREFILL) return 0;
-    if (n < 1024 || n > (compact ? 8192 : 4096) ||
+    const bool q8 = op->src[0]->type == GGML_TYPE_Q8_0 &&
+            (routed ? op->ne[1] == 8 : kind == GGML_NEMO_PROJECT || op->src[0]->ne[0] == 2048);
+    if (n < 1024 || n > (compact || q8 ? 8192 : 4096) ||
             op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) ||
             !ggml_is_contiguous_rows(op->src[0]) || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
             op->src[0]->nb[1] != ggml_row_size(op->src[0]->type, op->src[0]->ne[0])) return 0;
@@ -1109,7 +1111,7 @@ static int sme_columns(const struct ggml_tensor * op) {
     } else if (!ggml_is_matrix(op) ||
             !((k == 3072 && (m == 1536 || m == 3072 || m == 4096 || m == 4608 || m == 9216 || m == 12288)) ||
               ((k == 1536 || k == 12288 || k == 4096) && m == 3072) ||
-              (k == 2048 && (m == 12288 || m == 8192)) || (k == 4096 && m == 2048) ||
+              (k == 2048 && (m == 12288 || m == 8192 || (q8 && m == 4096))) || (k == 4096 && m == 2048) ||
               (k == 8192 && m == 260 && op->src[0]->type == GGML_TYPE_Q8_0))) return 0;
     switch (op->src[0]->type) {
         case GGML_TYPE_Q1_0: return routed && op->ne[1] == 16 ? (int)m : 0;
@@ -1124,6 +1126,7 @@ static int sme_columns(const struct ggml_tensor * op) {
     // Leave whole 64-column tiles on Metal. The final HC panel contains
     // four valid columns after the two complete 32-column SME panels.
     if (m == 260) return 96;
+    if (m == 4096) return 1664;
     if (k == 4096) return 896;
     return m == 12288 ? 5120 : 3328;
 }

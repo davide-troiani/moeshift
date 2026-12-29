@@ -11,8 +11,8 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | Setting | Default | Effect |
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
-| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next, HY Flash and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
-| `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 reuses the allocation for decode windows. |
+| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 and MiniCPM-o / Flash Next, HY Flash and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
+| `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 and MiniCPM-o reuse the allocation for decode windows. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
 The three `args` entries also accept CLI overrides with the corresponding
@@ -23,13 +23,21 @@ The examples use window 12 (16 for HY Flash) and prefetch depth 3. See
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
-limit. With SSD streaming, HY Flash, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
+limit. With SSD streaming, HY Flash, Inkling, MiniCPM-o 5.5, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
 when the request sets `cache_prompt` to `false`. This avoids rereading experts
 for short batches at the user boundary and the end of the prompt. Different
 batch boundaries can change numerical rounding and the generated text, even
 at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
-for Qwen4, 512 for Flash Next, HY Flash and NemoChonk, and 128 for Inkling 2 Mini.
+for Qwen4 and MiniCPM-o, 512 for Flash Next, HY Flash and NemoChonk, and 128 for Inkling 2 Mini.
+
+[MiniCPM-o 5.5 Q8_0](../../configs/minicpm-o-5.5-q8.json) alternates two
+816 MiB buffers. From 1,024 tokens, the first read overlaps attention and
+subsequent reads overlap computation on the previous layer. On M4 Pro,
+Metal and SME can split Q8_0 projections up to 8,192 tokens. The model
+shares Qwen4's fused convolution, recurrent update, grouped attention and
+eight-expert reduction. It retains the Qwen3.5 normalization, SiLU gate
+and dense causal mask. Decode reuses the allocation for per-layer windows.
 
 [HY4.1 Flash IQ2_XXS](../../configs/hy4.1-flash.json) uses one 1,215 MiB
 buffer for its 41 packed layers. For batches of at least 1,024 tokens the

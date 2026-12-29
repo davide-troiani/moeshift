@@ -529,7 +529,7 @@ struct llama_moe_slot_runtime::impl {
             const size_t first = offset/page*page;
             const size_t span = offset + bytes - first;
             const size_t count = (span + page - 1)/page;
-            char status[513]; // Up to 2 MiB of weights and a partial page.
+            char status[513]; // Covers a Q8_0 expert on Apple Silicon with 16 KiB pages.
             if (count > sizeof(status) || mincore(source + first, span, status) != 0 ||
                     !std::all_of(status, status + count, [](char p) { return p & MINCORE_INCORE; })) {
                 return false;
@@ -931,8 +931,7 @@ install_timing start_demand(
             (int) n_expert, moe_ssd_io_threads(), stride0,
             park_window_enabled() ? "on" : "off");
 
-        lookahead.dispatch_reads = llm_arch_has_latent_moe(model.arch) ||
-            (model.arch == LLM_ARCH_QWEN4EXP && n_expert == 256 && model.hparams.n_embd == 2048);
+        lookahead.dispatch_reads = llm_arch_has_latent_moe(model.arch) || llm_is_qwen_moe_35b(model.arch, model.hparams);
         lookahead.init((int32_t) n_slots, n_expert, last_moe_layer,
             [this](int layer, int expert, int slot) {
                 if (slot < 0) {
@@ -1796,7 +1795,8 @@ install_timing start_demand(
             if (window_mode && count == 1 && state.copy_resident(dst[0].iov_base, offset, stride)) {
                 io_bytes_all.fetch_add(stride, std::memory_order_relaxed);
                 io_calls_all.fetch_add(1, std::memory_order_relaxed);
-            } else if (window_mode && state.source && count == 1 && llm_arch_has_latent_moe(model.arch)) {
+            } else if (window_mode && state.source && count == 1 &&
+                       (llm_arch_has_latent_moe(model.arch) || llm_is_qwen35moe_35b(model.arch, model.hparams))) {
                 const int fd = fd_for(path);
                 struct radvisory hint = { (off_t)offset, (int)stride };
                 fcntl(fd, F_RDADVISE, &hint);
@@ -2016,6 +2016,7 @@ install_timing start_demand(
         const bool nemo = model.arch == LLM_ARCH_NEMOCHONK;
         const bool hy = model.arch == LLM_ARCH_HY_V4_FLASH;
         const bool qwen = model.arch == LLM_ARCH_QWEN4EXP;
+        const bool qwen35 = llm_is_qwen35moe_35b(model.arch, model.hparams);
         if (n_slots != n_expert || model.hparams.n_expert_used != (hy ? 16 : nemo ? 10 : 8) || prewarm_enabled ||
             !prefill_pipeline_enabled(1024, true) || decode_aliases || !std::getenv("LLAMA_LES_DECODE_BANK") ||
             std::stoul(std::getenv("LLAMA_LES_DECODE_BANK")) != 0) return;
@@ -2043,11 +2044,14 @@ install_timing start_demand(
                     if (type != GGML_TYPE_MXFP4 && type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS &&
                         type != GGML_TYPE_IQ2_S && type != GGML_TYPE_IQ2_XXS) return;
                 }
-            } else if (hy) {
-                if (n_expert != 512 || st.bindings.size() != 3) return;
+            } else if (hy || qwen35) {
+                if (st.bindings.size() != 3 || (hy && n_expert != 512) ||
+                    (qwen35 && int(&st - layers.data()) != n)) return;
                 size_t offset = st.pack_base;
                 for (const auto & b : st.bindings) {
-                    if (b.tensor->ne[0] != 1536 || b.tensor->ne[1] != 1536 || b.entry->offset != offset) return;
+                    if (b.entry->offset != offset) return;
+                    if (hy && (b.tensor->ne[0] != 1536 || b.tensor->ne[1] != 1536)) return;
+                    if (qwen35 && b.tensor->type != GGML_TYPE_Q8_0) return;
                     offset += b.entry->bytes_per_expert;
                 }
                 if (offset - st.pack_base != st.pack_stride) return;
@@ -2058,7 +2062,7 @@ install_timing start_demand(
             bytes += st.window_width * st.dec_pack_stride;
         }
         const int banks = hy ? 1 : 2;
-        if ((nemo && n != 28) || (hy && n != 41) || (qwen && (!iq3 || n != 40)) ||
+        if ((nemo && n != 28) || (hy && n != 41) || (qwen && (!iq3 || n != 40)) || (qwen35 && n != 40) ||
             std::max(banks*pitch, bytes) > ggml_backend_buffer_get_size(buffer)) return;
         if (qwen && (!model.output || !model.output->buffer || ggml_nbytes(model.output) < pitch ||
             !lookup_metal_buf_fn(model.output->buffer, "ggml_backend_metal_buffer_park") ||
@@ -2078,7 +2082,7 @@ install_timing start_demand(
             st.published.assign(n_expert, -1);
             // Reserve room for eight selected experts and three pending reads.
             // Reassign the remaining slots to protected entries at the same capacity.
-            if (qwen && st.protected_cache.enabled()) st.protected_cache.recent_limit = 11;
+            if ((qwen || qwen35) && st.protected_cache.enabled()) st.protected_cache.recent_limit = 11;
             // With two banks the final layer must occupy the lower half.
             st.prompt_pack = data + (--n % banks)*pitch;
             st.decode_pack = data + decode_bytes;
@@ -2086,7 +2090,7 @@ install_timing start_demand(
             const int fd = fd_for(st.dec_pack_path);
             const size_t size = st.dec_pack_base + n_expert*st.dec_pack_stride;
             struct stat info;
-            if ((qwen || hy || (nemo && iq3)) && fstat(fd, &info) == 0 && info.st_size >= (off_t) size) {
+            if ((qwen || qwen35 || hy || (nemo && iq3)) && fstat(fd, &info) == 0 && info.st_size >= (off_t) size) {
                 void * mapping = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
                 if (mapping != MAP_FAILED) {
                     if (!qwen) fcntl(fd, F_RDAHEAD, 0);
@@ -2254,7 +2258,7 @@ install_timing start_demand(
         t.n_th = 1;
 #if defined(__APPLE__) && TARGET_OS_OSX
         // Disjoint slots. Complete all copies before reusing the staging buffer.
-        if (model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_embd == 2048 && n_expert == 256 && t.n >= 32) {
+        if (t.n >= 32 && llm_is_qwen_moe_35b(model.arch, model.hparams)) {
             t.n_th = 6;
             auto stripe = [&](size_t i) {
                 for (size_t j = i; j < pending.size(); j += t.n_th) copy(j);
@@ -2869,9 +2873,8 @@ llama_moe_slot_runtime::llama_moe_slot_runtime(const llama_model & model) :
     }
     // The first allocation includes both phases. Drop the unused decode
     // windows before the scheduler reserves the prompt graph.
-    const bool qwen4_35b = model.arch == LLM_ARCH_QWEN4EXP && model.hparams.n_embd == 2048 && pimpl->n_expert == 256;
-    if ((qwen4_35b || llm_arch_has_latent_moe(model.arch)) && !model.hparams.no_alloc &&
-        pimpl->decode_window > 0 && pimpl->shared_bank && std::getenv("LLAMA_LES_DECODE_BANK")) {
+    if ((llm_is_qwen_moe_35b(model.arch, model.hparams) || llm_arch_has_latent_moe(model.arch)) &&
+        !model.hparams.no_alloc && pimpl->decode_window > 0 && pimpl->shared_bank && std::getenv("LLAMA_LES_DECODE_BANK")) {
         pimpl->prepare_packs();
         pimpl->adaptive_decode = true;
         set_adaptive_phase(false);
@@ -3000,8 +3003,7 @@ void llama_moe_slot_runtime::ensure_unparked() {
 }
 
 void llama_moe_slot_runtime::start_prefill(int n_tokens) {
-    if (!llm_arch_has_latent_moe(pimpl->model.arch) || !pimpl->prompt_bytes ||
-        !pimpl->prefill_pipeline_enabled(n_tokens)) return;
+    if (!pimpl->prompt_bytes || !pimpl->prefill_pipeline_enabled(n_tokens)) return;
     pimpl->stop_prefill_read();
     pimpl->resize_prompt(true);
     pimpl->start_prefill_read(pimpl->first_moe_layer);

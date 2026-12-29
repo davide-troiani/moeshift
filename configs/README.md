@@ -61,8 +61,10 @@ in the same directory on SSD.
 
 Allow about 209 GB in total. The example uses an 8,192-token context,
 F16 latent cache, a 6,144-token prefill limit and 512 prefill slots.
-Reducing `prefill-max-tokens` lowers temporary memory use and may require
-extra passes over the experts. Context shifting is disabled for this model.
+For long prompts the [prefill pipeline](../docs/les/adaptive-prefill.md)
+reuses one layer buffer while computing attention. Reducing
+`prefill-max-tokens` lowers temporary memory use and may require extra
+passes over the experts. Context shifting is disabled for this model.
 For direct replies, set `enable_thinking` to `false` in `chat_template_kwargs`.
 An explicit `chat_template_kwargs.reasoning_effort` (`high` or `no_think`)
 takes precedence.

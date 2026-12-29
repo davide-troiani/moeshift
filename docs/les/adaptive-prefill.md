@@ -31,13 +31,29 @@ at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
 for Qwen4, 512 for Flash Next, HY Flash and NemoChonk, and 128 for Inkling 2 Mini.
 
-[HY4.1 Flash IQ2_XXS](../../configs/hy4.1-flash.json) uses 41 packed
-layers with mixed gate, up and down quantizations. The two 1,215 MiB
-buffers alternate on batches of at least 1,024 tokens. The first read
-overlaps the dense layer. Metal builds compact tiles for 16 routes, clamps
-SwiGLU in place and combines the outputs with one weighted reduction.
-For a multiple of 256 key groups, Metal also combines the 16 indexer
-score planes and the causal group mask in one pass.
+[HY4.1 Flash IQ2_XXS](../../configs/hy4.1-flash.json) uses one 1,215 MiB
+buffer for its 41 packed layers. For batches of at least 1,024 tokens the
+first read overlaps the dense layer. After each routed FFN, a scalar
+dependency lets the SSD reader reuse the buffer during the next attention
+layer. The next router waits for the read to finish before publishing IDs.
+Shorter batches load only the selected experts.
+
+On M4 Pro with shared storage and 512-bit SME, batches of 1,024–8,192
+tokens can split the large attention projections and all three routed
+projections between Metal and the CPU. SME handles complete 32-row tiles
+from up to 64 busy experts. Metal handles the rest, including partial tiles.
+Both use the same half inputs and FP32 accumulation order. The single expert
+buffer leaves room for the temporary panels, which are released at decode.
+
+In the F16 latent cache path, Metal groups 16 query heads for prefill batches
+of at least 256 tokens. They share the same visible keys. The kernel skips
+fully masked groups of eight keys and retains the 64-key softmax steps and
+per-head sinks. Metal also applies the attention gate while reordering V,
+mixes the four residual streams, and pools four indexer keys per group.
+Pooling also runs during decode. For a multiple of 256 key groups, Metal
+combines the 16 indexer score planes and the causal group mask in one pass.
+The router still selects 16 experts per token. Metal clamps SwiGLU in place
+and combines their outputs in router order.
 
 NemoChonk Nano sizes each of its two prefill buffers for the largest of the
 28 routed layers. Each buffer holds 1,632 MiB for MXFP4_MOE or 1,320 MiB

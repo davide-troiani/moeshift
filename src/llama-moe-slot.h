@@ -61,6 +61,7 @@ public:
     void park_expert_memory();
     void ensure_unparked();
     void start_prefill(int n_tokens);
+    void prefill_after(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * result, int layer);
     bool adaptive_phase_change(bool decode) const;
     void set_adaptive_phase(bool decode);
 

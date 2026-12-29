@@ -2,6 +2,7 @@
 #include "models.h"
 #include "../../ggml/src/ggml-metal/ggml-metal-impl.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-moe-slot.h"
 #include "llama-moe-tensor-loader.h"
 
 #include <algorithm>
@@ -336,13 +337,37 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_mask(
     };
 
     auto * rows = ggml_get_rows(ctx0, keys, ggml_reshape_1d(ctx0, inp->members, np*k));
-    auto * pv = ggml_view_3d(ctx0, rows, d, k, np, rows->nb[1], k*rows->nb[1], 0);
-    auto * pg = ggml_view_3d(ctx0, rows, d, k, np, rows->nb[1], k*rows->nb[1], d*rows->nb[0]);
-    auto * logits = ggml_add(ctx0, pg, l.indexer_compressor_ape);
-    logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3));
-    auto * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, k, d*np));
-    pv = ggml_cont(ctx0, ggml_permute(ctx0, pv, 1, 0, 2, 3));
-    auto * pooled = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, probs, k, d, np), pv));
+    ggml_tensor * pooled;
+    if (moe_slots && d == 128 && k == 4 && rows->type == GGML_TYPE_F32 &&
+        l.indexer_compressor_ape->type == GGML_TYPE_F32 && ggml_is_contiguous(l.indexer_compressor_ape)) {
+        ggml_tensor * args[] = {rows, l.indexer_compressor_ape};
+        pooled = ggml_custom_4d(ctx0, GGML_TYPE_F32, d, np, 1, 1, args, 2,
+                [](ggml_tensor * dst, int, int, void *) {
+                    const auto * rows = (const float *) dst->src[0]->data;
+                    const auto * bias = (const float *) dst->src[1]->data;
+                    for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+                        const auto * v = rows + i/128*1024 + i%128;
+                        float p[4], total = 0, result = 0;
+                        for (int j = 0; j < 4; ++j) p[j] = v[256*j + 128] + bias[128*j + i%128];
+                        const float peak = *std::max_element(p, p+4);
+                        for (auto & x : p) {
+                            x = std::exp(x - peak);
+                            total += x;
+                        }
+                        for (int j = 0; j < 4; ++j) result += (p[j]/total)*v[256*j];
+                        ((float *) dst->data)[i] = result;
+                    }
+                }, 1, nullptr);
+        pooled->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_POOL4;
+    } else {
+        auto * pv = ggml_view_3d(ctx0, rows, d, k, np, rows->nb[1], k*rows->nb[1], 0);
+        auto * pg = ggml_view_3d(ctx0, rows, d, k, np, rows->nb[1], k*rows->nb[1], d*rows->nb[0]);
+        auto * logits = ggml_add(ctx0, pg, l.indexer_compressor_ape);
+        logits = ggml_cont(ctx0, ggml_permute(ctx0, logits, 1, 0, 2, 3));
+        auto * probs = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, logits, k, d*np));
+        pv = ggml_cont(ctx0, ggml_permute(ctx0, pv, 1, 0, 2, 3));
+        pooled = ggml_sum_rows(ctx0, ggml_mul(ctx0, ggml_reshape_3d(ctx0, probs, k, d, np), pv));
+    }
     pooled = build_norm(ggml_reshape_2d(ctx0, pooled, d, np), l.indexer_compressor_norm, nullptr, LLM_NORM_RMS, il);
     pooled = rope(ggml_reshape_3d(ctx0, pooled, d, 1, np), inp->positions);
     auto * iq = rope(ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, qr), d, heads, n_tokens), pos);
@@ -420,8 +445,26 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(ggml_tensor * x, g
                                   ggml_row_size(raw->type, rank + n_rot));
         mask = build_pool_mask(keys, x, qr, pos, il);
     }
-    auto * out = build_attn_mha(q, k, v, nullptr, mask, l.attn_sinks, l.wv_b, 1.0f/sqrtf(dk), il);
-    out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, build_lora_mm(l.wqkv_gate, x)));
+    const bool fuse_gate = moe_slots && cparams.flash_attn && n_tokens >= 256 && l.wv_b->ne[1] == 256;
+    auto * out = build_attn_mha(q, k, v, nullptr, mask, l.attn_sinks, fuse_gate ? nullptr : l.wv_b, 1.0f/sqrtf(dk), il);
+    auto * gate = build_lora_mm(l.wqkv_gate, x);
+    if (fuse_gate) {
+        // Read V directly in projection order and overwrite the gate with the token-major result.
+        auto * latent = ggml_reshape_3d(ctx0, out, rank, heads, n_tokens);
+        auto * values = ggml_mul_mat(ctx0, l.wv_b, ggml_permute(ctx0, latent, 0, 2, 1, 3));
+        cb(values, "fattn_mla", il);
+        out = ggml_custom_inplace(ctx0, gate, &values, 1, [](ggml_tensor * dst, int, int, void *) {
+            const auto * v = (const float *) dst->src[1]->data;
+            auto * g = (float *) dst->data;
+            for (int64_t i = 0; i < ggml_nelements(dst); ++i) {
+                const auto row = i%dst->ne[0]/256*dst->ne[1] + i/dst->ne[0];
+                g[i] = v[row*256 + i%256] * (1.0f/(1.0f + std::exp(-g[i])));
+            }
+        }, 1, nullptr);
+        out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_GATE;
+    } else {
+        out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, gate));
+    }
     return build_norm(build_lora_mm(l.wo, out), l.attn_post_norm, nullptr, LLM_NORM_RMS, il);
 }
 
@@ -439,6 +482,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_latent_moe(ggml_tensor * x, 
             moe_decode_phase && l.ffn_down_exps_dec ? l.ffn_down_exps_dec : l.ffn_down_exps,
             l.ffn_exp_probs_b, n_expert, n_expert_used, LLM_FFN_SILU, hparams.expert_weights_norm,
             hparams.expert_weights_scale, (llama_expert_gating_func_type) hparams.expert_gating_func, il, logits);
+    if (moe_slots && !moe_decode_phase) moe_slots->prefill_after(ctx0, gf, out, il);
     return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, out));
 }
 
@@ -470,6 +514,31 @@ llama_model_hy_v4_flash::graph::graph(const llama_model_hy_v4_flash & model, con
 
     // Independent residual streams share one attention or FFN update with learned input and output gates.
     ggml_tensor * post = nullptr;
+    const bool fuse_hc = moe_slots && hc == 4 && n_embd == 3072;
+    auto mix_streams = [&](ggml_tensor * gates, ggml_tensor * update) {
+        const int64_t nt = streams->ne[2];
+        ggml_tensor * inputs[] = {streams, gates, update};
+        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, update ? hc : nt, update ? nt : 1, 1,
+                inputs, update ? 3 : 2, [](ggml_tensor * dst, int, int, void *) {
+                    const auto * x = (const float *) dst->src[0]->data;
+                    const auto * g = (const float *) dst->src[1]->data;
+                    const auto * u = dst->src[2] ? (const float *) dst->src[2]->data : nullptr;
+                    auto * y = (float *) dst->data;
+                    for (int64_t t = 0; t < dst->src[0]->ne[2]; ++t) {
+                        for (int c = 0; c < 3072; ++c) {
+                            float sum = 0;
+                            for (int j = 0; j < 4; ++j) {
+                                const auto i = (4*t+j)*3072 + c;
+                                if (u) y[i] = x[i] + u[t*3072+c]*g[4*t+j];
+                                else sum += x[i]*g[4*t+j];
+                            }
+                            if (!u) y[t*3072+c] = sum;
+                        }
+                    }
+                }, 1, nullptr);
+        out->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_HC;
+        return out;
+    };
     auto read = [&](ggml_tensor * fn, ggml_tensor * scale, ggml_tensor * base) {
         const int64_t nt = streams->ne[2];
         auto * flat = ggml_reshape_2d(ctx0, streams, hc*n_embd, nt);
@@ -483,6 +552,7 @@ llama_model_hy_v4_flash::graph::graph(const llama_model_hy_v4_flash & model, con
         };
         auto * pre = gates(0, 1.0f);
         if (mix->ne[0] == 2*hc) post = gates(1, model.hc_magnitude);
+        if (fuse_hc) return mix_streams(pre, nullptr);
         ggml_tensor * sum = nullptr;
         for (int i = 0; i < hc; ++i) {
             auto * v = ggml_view_2d(ctx0, streams, n_embd, nt, streams->nb[2], i*streams->nb[1]);
@@ -493,6 +563,10 @@ llama_model_hy_v4_flash::graph::graph(const llama_model_hy_v4_flash & model, con
         return sum;
     };
     auto write = [&](ggml_tensor * update) {
+        if (fuse_hc) {
+            streams = mix_streams(post, update);
+            return;
+        }
         auto * u = ggml_reshape_3d(ctx0, update, n_embd, 1, n_tokens);
         u = ggml_repeat_4d(ctx0, u, n_embd, hc, n_tokens, 1);
         streams = ggml_add(ctx0, streams, ggml_mul(ctx0, u, ggml_reshape_3d(ctx0, post, 1, hc, n_tokens)));

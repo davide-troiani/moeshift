@@ -1049,13 +1049,14 @@ static bool sme_512(void) {
 }
 
 // These partitions are tuned for M4 Pro with shared, CPU-visible storage.
-// Allow more Nano down tiles because SME can skip zero activations.
+// HY splits up to 13/32 of its 16 routes. Nano can skip zero down activations.
 enum { SME_EXPERTS = 16 };
 static int sme_tiles(const struct ggml_tensor * op) {
     const int rows = (int)op->ne[2];
+    if (op->ne[1] == 16) return rows*13/64;
     return op->ne[1] != 10 ? rows*7/64 : op->ne[0] == 768 ? rows*22/128 : rows*17/128;
 }
-static int sme_experts(int active) { return active == 10 ? 32 : SME_EXPERTS; }
+static int sme_experts(int active) { return active == 16 ? 64 : active == 10 ? 32 : SME_EXPERTS; }
 
 static bool sme_device(ggml_metal_device_t dev) {
     const struct ggml_metal_device_props * props = ggml_metal_device_get_props(dev);
@@ -1072,38 +1073,46 @@ static bool sme_device(ggml_metal_device_t dev) {
     return supported;
 }
 
-static bool nemo_sme(const struct ggml_tensor * op) {
-    return op->op == GGML_OP_MUL_MAT_ID ? op->ne[1] == 10 : op->src[0]->ne[0] == 3072 || op->ne[0] == 3072;
+static bool compact_sme(const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_MUL_MAT_ID) return op->ne[1] == 10 || op->ne[1] == 16;
+    return op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_PREFILL ||
+           op->src[0]->ne[0] == 3072 || op->ne[0] == 3072;
 }
 
 static int sme_columns(const struct ggml_tensor * op) {
     if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) return 0;
     const bool routed = op->op == GGML_OP_MUL_MAT_ID;
     const int64_t n = op->ne[routed ? 2 : 1];
-    const bool nemo = nemo_sme(op);
-    if ((op->op_params[GGML_MOE_PIPELINE_PARAM] != GGML_QWEN4_TILES &&
-            op->op_params[GGML_MOE_PIPELINE_PARAM] != GGML_NEMO_PROJECT) || n < 1024 || n > (nemo ? 8192 : 4096) ||
+    const bool compact = compact_sme(op);
+    const int kind = op->op_params[GGML_MOE_PIPELINE_PARAM];
+    if (kind != GGML_QWEN4_TILES && kind != GGML_NEMO_PROJECT && kind != GGML_HY_PREFILL) return 0;
+    if (n < 1024 || n > (compact ? 8192 : 4096) ||
             op->src[1]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[1]) ||
             !ggml_is_contiguous_rows(op->src[0]) || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) ||
             op->src[0]->nb[1] != ggml_row_size(op->src[0]->type, op->src[0]->ne[0])) return 0;
     const int64_t k = op->src[0]->ne[0], m = op->ne[0];
     if (routed) {
-        const int experts = nemo ? 512 : 256;
-        const int used = nemo ? 10 : 8;
-        const int hidden = nemo ? 4096 : 512;
-        const int latent = nemo ? 768 : 2048;
+        const bool hy = op->ne[1] == 16;
+        const int experts = compact ? 512 : 256;
+        const int used = hy ? 16 : compact ? 10 : 8;
+        const int hidden = hy ? 1536 : compact ? 4096 : 512;
+        const int latent = hy ? 1536 : compact ? 768 : 2048;
         if (op->src[0]->ne[2] != experts || op->ne[1] != used || op->ne[3] != 1 ||
                 op->op_params[GGML_MOE_PHASE_PARAM] != GGML_MOE_PHASE_ALL ||
                 op->src[2]->type != GGML_TYPE_I32 || op->src[2]->ne[0] != used || !ggml_is_contiguous(op->src[2]) ||
                 op->src[0]->nb[2] > UINT32_MAX/experts ||
                 !((k == latent && m == hidden && op->src[1]->ne[1] == 1) ||
                   (k == hidden && m == latent && op->src[1]->ne[1] == used))) return 0;
+    } else if (kind == GGML_HY_PREFILL) {
+        if (!ggml_is_matrix(op) || !(((k == 3072 || k == 1024) && (m == 8192 || m == 16384)) ||
+                ((k == 8192 || k == 16384) && m == 3072))) return 0;
     } else if (!ggml_is_matrix(op) ||
             !((k == 3072 && (m == 1536 || m == 3072 || m == 4096 || m == 4608 || m == 9216 || m == 12288)) ||
               ((k == 1536 || k == 12288 || k == 4096) && m == 3072) ||
               (k == 2048 && (m == 12288 || m == 8192)) || (k == 4096 && m == 2048) ||
               (k == 8192 && m == 260 && op->src[0]->type == GGML_TYPE_Q8_0))) return 0;
     switch (op->src[0]->type) {
+        case GGML_TYPE_Q1_0: return routed && op->ne[1] == 16 ? (int)m : 0;
         case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
         case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_XXS:
@@ -1111,7 +1120,7 @@ static int sme_columns(const struct ggml_tensor * op) {
         default: return 0;
     }
     if (routed) return (int)m;
-    if (nemo) return (int)((m*25 + 4096)/8192)*128;
+    if (compact) return (int)((m*25 + 4096)/8192)*128;
     // Leave whole 64-column tiles on Metal. The final HC panel contains
     // four valid columns after the two complete 32-column SME panels.
     if (m == 260) return 96;
@@ -1121,7 +1130,7 @@ static int sme_columns(const struct ggml_tensor * op) {
 
 size_t ggml_metal_sme_scratch(ggml_metal_device_t dev, const struct ggml_tensor * op) {
     int cols = sme_columns(op);
-    if (!cols || nemo_sme(op) || !sme_device(dev)) return 0;
+    if (!cols || compact_sme(op) || !sme_device(dev)) return 0;
     int rows = (int)op->ne[1];
     if (op->op == GGML_OP_MUL_MAT_ID) {
         cols *= SME_EXPERTS;
@@ -1277,7 +1286,7 @@ static enum ggml_status compute_prefill(ggml_metal_t ctx, struct ggml_cgraph * g
             out.offs += ggml_metal_op_mul_mat_id_extra_ids(t);
             GGML_ASSERT(routes.offs + sme_tiles(t)*33*sizeof(uint32_t) <= out.offs);
         }
-        const bool compact = nemo_sme(t);
+        const bool compact = compact_sme(t);
         size_t panel_bytes = 0;
         struct ggml_metal_pipeline_with_params scatter = {0};
         if (compact) {

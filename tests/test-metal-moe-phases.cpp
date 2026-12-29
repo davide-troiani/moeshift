@@ -333,6 +333,44 @@ static void test_qwen4_attention(ggml_backend_t backend, int width) {
     ggml_backend_buffer_free(buffer);
 }
 
+// Full SME tiles, one partial tile per hot expert and nine-bit expert IDs.
+static void test_hy_routed_prefill(ggml_backend_t backend) {
+    constexpr int n = 1025, d = 1536, active = 16;
+    ggml_context_ptr storage(ggml_init({1024*1024, nullptr, true}));
+    auto * ctx = storage.get();
+    auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, active, n);
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, 1, n);
+    auto * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q1_0, d, d, 512);
+    auto * y = ggml_mul_mat_id(ctx, w, x, ids);
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, y);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buffer) throw std::runtime_error("HY prefill allocation failed");
+    std::vector<int32_t> routes(active*n);
+    std::vector<float> input(d*n);
+    std::vector<uint8_t> expert(w->nb[2]);
+    std::mt19937 rng(31);
+    for (int j = 0; j < active; ++j) {
+        const int id = 511 - 31*j;
+        for (int i = 0; i < n; ++i) routes[i*active + (i+j)%active] = id;
+        for (auto & b : expert) b = rng();
+        for (size_t i = 1; i < expert.size(); i += ggml_type_size(w->type)) expert[i] = 0x20;
+        ggml_backend_tensor_set(w, expert.data(), id*w->nb[2], expert.size());
+    }
+    for (auto & f : input) f = std::uniform_real_distribution<float>(-1, 1)(rng);
+    ggml_backend_tensor_set(x, input.data(), 0, ggml_nbytes(x));
+    ggml_backend_tensor_set(ids, routes.data(), 0, ggml_nbytes(ids));
+    std::vector<float> ref(ggml_nelements(y)), got(ref.size());
+    for (auto * output : {&ref, &got}) {
+        if (output == &got) y->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+        ggml_backend_tensor_memset(y, 0xff, 0, ggml_nbytes(y));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("HY routed prefill failed");
+        ggml_backend_tensor_get(y, output->data(), 0, ggml_nbytes(y));
+    }
+    if (got != ref) throw std::runtime_error("HY routed prefill changed the Metal reduction");
+}
+
 // Compare the prefill shortcuts with the ordinary Metal graph, including a
 // partial four-token convolution tile and routes above the 8-bit boundary.
 static void test_nemo_prefill(ggml_backend_t backend) {
@@ -346,12 +384,12 @@ static void test_nemo_prefill(ggml_backend_t backend) {
         inputs.push_back(t);
         return t;
     };
-    struct pair { ggml_tensor * a; ggml_tensor * b; const char * name; };
+    struct pair { ggml_tensor * a; ggml_tensor * b; const char * name; bool exact; };
     std::vector<pair> cases;
-    auto compare = [&](ggml_tensor * a, ggml_tensor * b, const char * name) {
+    auto compare = [&](ggml_tensor * a, ggml_tensor * b, const char * name, bool exact = false) {
         ggml_build_forward_expand(graph, a);
         ggml_build_forward_expand(graph, b);
-        cases.push_back({a, b, name});
+        cases.push_back({a, b, name, exact});
     };
 
     auto * routes = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 10, nt);
@@ -382,6 +420,62 @@ static void test_nemo_prefill(ggml_backend_t backend) {
     auto * hy_index = ggml_custom_4d(ctx, GGML_TYPE_F32, 256, nt, 1, 1, hy_parts, 3, nullptr, 1, nullptr);
     hy_index->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_INDEX16;
     compare(ggml_add(ctx, ggml_reshape_2d(ctx, hy_sum, 256, nt), hy_mask), hy_index, "HY indexer");
+
+    auto * hy_rows = input(256, 4, nt);
+    auto * hy_bias = input(128, 4);
+    auto hy_plane = [&](int offset) {
+        return ggml_view_3d(ctx, hy_rows, 128, 4, nt, hy_rows->nb[1], hy_rows->nb[2], offset*sizeof(float));
+    };
+    auto * hy_logits = ggml_cont(ctx, ggml_permute(ctx, ggml_add(ctx, hy_plane(128), hy_bias), 1, 0, 2, 3));
+    auto * hy_values = ggml_cont(ctx, ggml_permute(ctx, hy_plane(0), 1, 0, 2, 3));
+    auto * hy_probs = ggml_soft_max(ctx, ggml_reshape_2d(ctx, hy_logits, 4, 128*nt));
+    auto * pooled = ggml_sum_rows(ctx, ggml_mul(ctx, ggml_reshape_3d(ctx, hy_probs, 4, 128, nt), hy_values));
+    ggml_tensor * hy_pool_inputs[] = {hy_rows, hy_bias};
+    auto * hy_pool = ggml_custom_4d(ctx, GGML_TYPE_F32, 128, nt, 1, 1, hy_pool_inputs, 2, nullptr, 1, nullptr);
+    hy_pool->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_POOL4;
+    compare(pooled, hy_pool, "HY indexer pooling", true);
+
+    auto * hy_streams = input(3072, 4, nt);
+    auto * hy_gates = input(4, nt);
+    auto * hy_update = input(3072, nt);
+    ggml_tensor * hc_args[] = {hy_streams, hy_gates, hy_update};
+    auto * hy_read = ggml_custom_4d(ctx, GGML_TYPE_F32, 3072, nt, 1, 1, hc_args, 2, nullptr, 1, nullptr);
+    auto * hy_write = ggml_custom_4d(ctx, GGML_TYPE_F32, 3072, 4, nt, 1, hc_args, 3, nullptr, 1, nullptr);
+    hy_read->op_params[GGML_MOE_PIPELINE_PARAM] = hy_write->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_HC;
+    auto * gates = ggml_reshape_3d(ctx, hy_gates, 1, 4, nt);
+    auto * terms = ggml_mul(ctx, hy_streams, gates);
+    ggml_tensor * hy_mixed = nullptr;
+    for (int j = 0; j < 4; ++j) {
+        auto * term = ggml_view_2d(ctx, terms, 3072, nt, terms->nb[2], j*terms->nb[1]);
+        hy_mixed = hy_mixed ? ggml_add(ctx, hy_mixed, term) : ggml_cont(ctx, term);
+    }
+    compare(hy_mixed, hy_read, "HY stream read", true);
+    auto * repeated = ggml_repeat(ctx, ggml_reshape_3d(ctx, hy_update, 3072, 1, nt), hy_streams);
+    compare(ggml_add(ctx, hy_streams, ggml_mul(ctx, repeated, gates)), hy_write, "HY stream write", true);
+
+    auto * hy_v = input(256, nt, 32);
+    auto * hy_g = ggml_scale(ctx, input(256*32, nt), 30.0f);
+    auto * ordered = ggml_cont_2d(ctx, ggml_permute(ctx, hy_v, 0, 2, 1, 3), 256*32, nt);
+    auto * gated = ggml_custom_inplace(ctx, hy_g, &hy_v, 1, nullptr, 1, nullptr);
+    gated->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_GATE;
+    compare(ggml_mul(ctx, ordered, ggml_sigmoid(ctx, hy_g)), gated, "HY attention gate", true);
+
+    auto * hy_mask_kv = input(192, nt, 1, GGML_TYPE_F16);
+    for (int nh : {32, 64}) {
+        auto * query = ggml_permute(ctx, input(576, nh, nt), 0, 2, 1, 3);
+        auto * kv = input(nh == 32 ? 832 : 576, 192, 1, GGML_TYPE_F16);
+        auto * key = ggml_view_2d(ctx, kv, 576, 192, kv->nb[1], 0);
+        auto * val = ggml_view_2d(ctx, kv, 512, 192, kv->nb[1], 0);
+        auto * sinks = ggml_scale(ctx, input(nh, 1), 80.0f);
+        auto attention = [&]() {
+            auto * result = ggml_flash_attn_ext(ctx, query, key, val, hy_mask_kv, 1.0f/16, 0, 0);
+            ggml_flash_attn_ext_add_sinks(result, sinks);
+            return result;
+        };
+        auto * fast = attention();
+        fast->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_PREFILL;
+        compare(attention(), fast, "HY latent attention", true);
+    }
 
     auto * scores = input(256, nt, 4);
     auto * weights = input(4, nt);
@@ -448,6 +542,12 @@ static void test_nemo_prefill(ggml_backend_t backend) {
     split->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_NEMO_PROJECT;
     compare(ggml_mul_mat(ctx, a, b), split, "Nemo dense projection");
 
+    auto * hy_q = input(1024, 8192, 1, GGML_TYPE_Q8_0);
+    auto * hy_x = input(1024, 1025);
+    auto * hy_split = ggml_mul_mat(ctx, hy_q, hy_x);
+    hy_split->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_PREFILL;
+    compare(ggml_mul_mat(ctx, hy_q, hy_x), hy_split, "HY split projection", true);
+
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
     if (!buffer) throw std::runtime_error("Nemo prefill allocation failed");
     std::mt19937 rng(31);
@@ -456,6 +556,7 @@ static void test_nemo_prefill(ggml_backend_t backend) {
         std::vector<float> data(ggml_nelements(t));
         for (size_t i = 0; i < data.size(); ++i) {
             float f = dist(rng);
+            if (t == hy_mask_kv) f = i%192 > i/192*3 || (i/8)%3 == 0 ? -INFINITY : 0;
             if (t == gate) f = (i/24)%3 == 0 ? -std::abs(f) : 0;
             if (t == beta) f = std::abs(f);
             if ((t == value && i%128 >= 64) || (t == initial && (i/128)%128 >= 64)) f = 0;
@@ -481,6 +582,7 @@ static void test_nemo_prefill(ggml_backend_t backend) {
         ggml_backend_tensor_get(test.a, want.data(), 0, ggml_nbytes(test.a));
         ggml_backend_tensor_get(test.b, got.data(), 0, ggml_nbytes(test.b));
         if (want.size() != got.size()) throw std::runtime_error(test.name);
+        if (test.exact && want != got) throw std::runtime_error(test.name);
         for (size_t i = 0; i < want.size(); ++i) {
             if (!(std::abs(want[i]-got[i]) <= 1e-5f)) throw std::runtime_error(test.name);
         }
@@ -556,6 +658,7 @@ int main() {
         test_expert_projection<16>(backend, type, 1536, 1536);
     }
     test_nemo_prefill(backend);
+    test_hy_routed_prefill(backend);
     for (int k : {768, 1536, 3072, 4096}) test_qwen4_projection(backend, GGML_TYPE_Q8_0, k, 3072);
     test_qwen4_slot_storage(backend);
     test_qwen4_slots<1>(backend);

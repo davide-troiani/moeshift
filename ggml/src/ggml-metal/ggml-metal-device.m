@@ -1084,6 +1084,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_CUSTOM:
             return op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_GDP ||
                    op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_INDEX16 ||
+                   op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_POOL4 ||
+                   op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_HC ||
+                   op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_GATE ||
                    op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_HY_SWIGLU ||
                    op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_INDEX4 ||
                    op->op_params[GGML_MOE_PIPELINE_PARAM] == GGML_NEMO_WRITE ||

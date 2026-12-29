@@ -1988,6 +1988,7 @@ install_timing start_demand(
     // The model tensors remain unmodified. Prompt and decode never overlap.
     std::map<ggml_tensor *, ggml_tensor> pack_views;
     size_t prompt_bytes = 0;
+    size_t prompt_pitch = 0;
     size_t decode_bytes = 0;
 
     ggml_backend_buffer_t output_buffer = nullptr;
@@ -1996,7 +1997,7 @@ install_timing start_demand(
     // The output matrix is in a separate read-only Metal view. While
     // streaming the inner layers we can reuse its budget for read-ahead.
     void resize_prompt(bool ahead) {
-        if (reading_prompt == ahead || !prompt_bytes) return;
+        if (reading_prompt == ahead || prompt_bytes == prompt_pitch) return;
         auto buffer = layers[first_moe_layer].bindings.front().tensor->buffer;
         auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(buffer));
         using ranges_fn = bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t);
@@ -2004,7 +2005,7 @@ install_timing start_demand(
             "ggml_backend_metal_buffer_active_ranges");
         auto park = output_buffer ? lookup_metal_buf_fn(output_buffer, "ggml_backend_metal_buffer_park") : nullptr;
         auto unpark = output_buffer ? lookup_metal_buf_fn(output_buffer, "ggml_backend_metal_buffer_unpark") : nullptr;
-        const size_t off = 0, bytes = ahead ? prompt_bytes : prompt_bytes/2;
+        const size_t off = 0, bytes = ahead ? prompt_bytes : prompt_pitch;
         if (!ranges || (output_buffer && (!park || !unpark || (ahead && !park(output_buffer)))) ||
             !ranges(buffer, &off, &bytes, 1) || (output_buffer && !ahead && !unpark(output_buffer)))
             throw std::runtime_error("failed to swap prompt read-ahead and output weights");
@@ -2056,8 +2057,9 @@ install_timing start_demand(
             pitch = std::max(pitch, n_expert * st.pack_stride);
             bytes += st.window_width * st.dec_pack_stride;
         }
+        const int banks = hy ? 1 : 2;
         if ((nemo && n != 28) || (hy && n != 41) || (qwen && (!iq3 || n != 40)) ||
-            std::max(2*pitch, bytes) > ggml_backend_buffer_get_size(buffer)) return;
+            std::max(banks*pitch, bytes) > ggml_backend_buffer_get_size(buffer)) return;
         if (qwen && (!model.output || !model.output->buffer || ggml_nbytes(model.output) < pitch ||
             !lookup_metal_buf_fn(model.output->buffer, "ggml_backend_metal_buffer_park") ||
             ggml_backend_buffer_get_size(model.output->buffer) > ggml_nbytes(model.output) + 2*16384)) return;
@@ -2069,15 +2071,16 @@ install_timing start_demand(
                     return !st.enabled || st.protected_cache.enabled();
                 });
         if (qwen) output_buffer = model.output->buffer;
-        prompt_bytes = 2*pitch;
+        prompt_pitch = pitch;
+        prompt_bytes = banks*pitch;
         for (auto & st : layers) {
             if (!st.enabled) continue;
             st.published.assign(n_expert, -1);
             // Reserve room for eight selected experts and three pending reads.
             // Reassign the remaining slots to protected entries at the same capacity.
             if (qwen && st.protected_cache.enabled()) st.protected_cache.recent_limit = 11;
-            // Alternate by routed layer. The final layer must occupy the lower half.
-            st.prompt_pack = data + (--n % 2)*pitch;
+            // With two banks the final layer must occupy the lower half.
+            st.prompt_pack = data + (--n % banks)*pitch;
             st.decode_pack = data + decode_bytes;
 #ifdef __APPLE__
             const int fd = fd_for(st.dec_pack_path);
@@ -2953,7 +2956,7 @@ void llama_moe_slot_runtime::set_adaptive_phase(bool decode) {
             if (decode) ranges.emplace_back(offset + discard, ggml_nbytes(base.first) - discard);
             else ranges.emplace_back(offset, pimpl->n_slots * base.second);
         }
-        if (pimpl->prompt_bytes) ranges = {{0, decode ? pimpl->decode_bytes : pimpl->prompt_bytes/2}};
+        if (pimpl->prompt_bytes) ranges = {{0, decode ? pimpl->decode_bytes : pimpl->prompt_pitch}};
         std::sort(ranges.begin(), ranges.end());
         std::vector<size_t> offsets, sizes;
         for (const auto & range : ranges) { offsets.push_back(range.first); sizes.push_back(range.second); }
@@ -3002,6 +3005,21 @@ void llama_moe_slot_runtime::start_prefill(int n_tokens) {
     pimpl->stop_prefill_read();
     pimpl->resize_prompt(true);
     pimpl->start_prefill_read(pimpl->first_moe_layer);
+}
+
+void llama_moe_slot_runtime::prefill_after(ggml_context * ctx, ggml_cgraph * graph, ggml_tensor * result, int layer) {
+    if (!pimpl->prompt_bytes || pimpl->prompt_pitch != pimpl->prompt_bytes ||
+        layer >= pimpl->last_moe_layer || !pimpl->prefill_pipeline_enabled(result->ne[1])) return;
+
+    // A scalar dependency releases the single bank after the last expert read.
+    // The next layer's attention hides the SSD transfer.
+    auto * done = ggml_view_1d(ctx, result, 1, 0);
+    ggml_build_forward_expand(graph, ggml_map_custom1(ctx, done,
+        [](ggml_tensor * dst, const ggml_tensor * src, int, int, void * arg) {
+            const auto & next = *static_cast<impl::map_userdata *>(arg);
+            memcpy(dst->data, src->data, sizeof(float));
+            next.runtime->pimpl->start_prefill_read(next.layer);
+        }, 1, &pimpl->userdata[layer + 1]));
 }
 
 void llama_moe_slot_runtime::prewarm_experts() {
@@ -3202,7 +3220,7 @@ void llama_moe_slot_runtime::process(
         pimpl->prefill_reader.join();
         if (!pimpl->prefill_error.empty()) throw std::runtime_error(pimpl->prefill_error);
         pimpl->prefill_layer = -1;
-        if (layer < pimpl->last_moe_layer) {
+        if (layer < pimpl->last_moe_layer && pimpl->prompt_pitch != pimpl->prompt_bytes) {
             int next = layer + 1;
             while (!pimpl->layers[next].enabled) ++next;
             pimpl->start_prefill_read(next);

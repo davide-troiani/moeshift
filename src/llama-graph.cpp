@@ -1114,6 +1114,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
             ((arch == LLM_ARCH_QWEN4EXP && hparams.n_embd == 2048 && hparams.n_expert == 256 && hparams.n_expert_used == 8) ||
              (arch == LLM_ARCH_NEMOCHONK && hparams.n_embd == 3072 && hparams.n_expert == 512 && hparams.n_expert_used == 10))) {
         res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+    } else if (arch == LLM_ARCH_HY_V4_FLASH && moe_slots && !moe_decode_phase && cur->ne[1] >= 1024 &&
+               hparams.n_embd == 3072 && hparams.n_expert == 512 && hparams.n_expert_used == 16) {
+        res->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_PREFILL;
     }
 
     for (const auto & lora : *loras) {
@@ -2398,6 +2401,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (arch == LLM_ARCH_QWEN4EXP && moe_slots && hparams.n_embd == 2048 &&
                 hparams.n_expert == 256 && hparams.n_expert_used == 8 && q->ne[1] >= 256 && !moe_decode_phase) {
             cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_TILES;
+        } else if (arch == LLM_ARCH_HY_V4_FLASH && moe_slots && q->ne[1] >= 256 && !moe_decode_phase) {
+            cur->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_HY_PREFILL;
         }
         cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
 

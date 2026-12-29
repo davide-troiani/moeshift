@@ -276,7 +276,7 @@ static bool test_qwen4(ggml_backend_t backend, int width) {
 
 // Exercise both output partitions and an incomplete final 32-token panel.
 static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m, bool uniform = false) {
-    constexpr int n = 1025;
+    const int n = type == GGML_TYPE_Q8_0 && (m == 4096 || k == 512) ? 4097 : 1025;
     auto * ctx = ggml_init({4*1024*1024, nullptr, true});
     auto * graph = ggml_new_graph(ctx);
     const bool nano = m == 768;
@@ -300,7 +300,7 @@ static bool test_projection(ggml_backend_t backend, ggml_type type, int k, int m
     std::vector<float> data;
     std::vector<uint8_t> bytes(w->nb[2]);
     if (routed) {
-        // The IQ blocks start with a half scale. Vary the
+        // These blocks start with a half scale. Vary the
         // scale across experts so that a wrong expert index fails the test.
         for (auto & v : bytes) v = rng() & 255;
         for (int e = 0; e < experts; ++e) {
@@ -351,12 +351,13 @@ int main() {
     for (auto type : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0}) {
         ok &= test_projection(backend, type, 4096, 2048);
     }
+    ok &= test_projection(backend, GGML_TYPE_Q8_0, 2048, 4096);
     ok &= test_projection(backend, GGML_TYPE_Q8_0, 12288, 3072);
     ok &= test_projection(backend, GGML_TYPE_IQ3_XXS, 4096, 768);
     ok &= test_projection(backend, GGML_TYPE_IQ3_XXS, 4096, 768, true);
     ok &= test_projection(backend, GGML_TYPE_Q8_0, 8192, 260);
     ok &= test_projection(backend, GGML_TYPE_Q5_K, 2048, 12288);
-    for (auto type : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
+    for (auto type : {GGML_TYPE_Q8_0, GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
         ok &= test_projection(backend, type, 2048, 512);
         ok &= test_projection(backend, type, 512, 2048);
     }

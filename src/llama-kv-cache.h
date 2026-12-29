@@ -369,6 +369,7 @@ public:
     //
 
     uint32_t get_n_kv() const;
+    const llama_kv_cells & get_cells(llama_seq_id seq_id) const { return kv->get_cells(seq_id); }
 
     ggml_type type_k() const;
     ggml_type type_v() const;

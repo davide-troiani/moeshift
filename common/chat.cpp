@@ -683,6 +683,15 @@ common_chat_templates_ptr common_chat_templates_init(const struct llama_model * 
         }
     }
 
+    // HY Flash formats its token suffix with Python str.format, unavailable in this Jinja runtime.
+    if (default_template_src.find("<｜hy_start{}｜>'.format(HYTK)") != std::string::npos) {
+        string_replace_all(default_template_src, "{}｜>'.format(HYTK)", "' ~ HYTK ~ '｜>'");
+        string_replace_all(default_template_src, "{}>'.format(HYTK)", "' ~ HYTK ~ '>'");
+        string_replace_all(default_template_src, "if not reasoning_effort is defined %}",
+                "if not reasoning_effort is defined and enable_thinking is false %}"
+                "{%- set reasoning_effort = 'no_think' %}{%- elif not reasoning_effort is defined %}");
+    }
+
     // TODO @ngxson : this is a temporary hack to prevent chat template from throwing an error
     // Ref: https://github.com/ggml-org/llama.cpp/pull/15230#issuecomment-3173959633
     if (default_template_src.find("<|channel|>") != std::string::npos

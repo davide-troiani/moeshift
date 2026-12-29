@@ -280,7 +280,7 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(*this, params);
 }
 
-std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_projection_pair(
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen_moe::build_projection_pair(
         ggml_tensor * a, ggml_tensor * b, ggml_tensor * x, int64_t n_second,
         ggml_tensor * a_scale, ggml_tensor * b_scale) {
     auto * projected = build_lora_mm(a, x, a_scale);
@@ -661,7 +661,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     ggml_build_forward_expand(gf, res->t_logits);
 }
 
-std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
+std::pair<ggml_tensor *, ggml_tensor *> llm_build_qwen_moe::build_qkvz(
                 ggml_tensor * input,
                         int   il) {
     const int64_t n_seqs       = ubatch.n_seqs;
@@ -679,14 +679,13 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
     return { qkv_mixed, z };
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
+ggml_tensor * llm_build_qwen_moe::build_norm_gated(
         ggml_tensor * input,
         ggml_tensor * weights,
         ggml_tensor * gate,
         int           layer) {
-    // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
-    ggml_tensor * gated = ggml_sigmoid(ctx0, gate);
+    ggml_tensor * gated = arch == LLM_ARCH_QWEN4EXP ? ggml_sigmoid(ctx0, gate) : ggml_silu(ctx0, gate);
 
     return ggml_mul(ctx0, normalized, gated);
 }
@@ -941,7 +940,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
 
 // Dense GQA self-attention restricted to the cells that top_k names.
 // The mask build below copies the MLA sparse path in llm_graph_context::build_attn.
-ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
+ggml_tensor * llm_build_qwen_moe::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
         ggml_tensor *             q_cur,
         ggml_tensor *             k_cur,
@@ -1010,15 +1009,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
 
-    // Tiled Flash Attention dequantizes Q8_0 to half inside every query
-    // tile. Reuse those same values across all 16 heads in a large prefill.
-    if (use_35b() && cparams.flash_attn && n_tokens >= 256 &&
-            k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
-            k->ne[0] == 256 && k->ne[1] == 2 && k->ne[3] == 1 && ggml_are_same_shape(k, v)) {
-        k = ggml_cast(ctx0, k, GGML_TYPE_F16);
-        v = ggml_cast(ctx0, v, GGML_TYPE_F16);
-    }
-
     ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, kq_mask_top_k, nullptr, nullptr, kq_scale, il);
     cb(cur, "kqv_out", il);
 
@@ -1037,13 +1027,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_tensor *             inp_pos,
         int *                     sections,
         int                       il) {
-    const int64_t n_embd_head = hparams.n_embd_head_v();
-    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
-
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa = mctx_hyb->get_idx() != nullptr && hparams.dsv4_compress_ratios[il] > 0;
 
     ggml_tensor * top_k = qsa ? build_qsa_top_k(mctx_hyb, cur, inp_pos, inp->get_kq_mask(), sections, il) : nullptr;
+
+    return build_gated_attn(inp, cur, inp_pos, sections, il, top_k);
+}
+
+ggml_tensor * llm_build_qwen_moe::build_gated_attn(
+        llm_graph_input_attn_kv * inp, ggml_tensor * cur, ggml_tensor * inp_pos,
+        int * sections, int il, ggml_tensor * top_k) {
+    const int64_t n_embd_head = hparams.n_embd_head_v();
+    GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
     // Qwen3Next uses a single Q projection that outputs query + gate
     ggml_tensor * Qcur_full = build_lora_mm(model.layers[il].wq, cur, model.layers[il].wq_s); // [ (n_embd_head * 2) * n_head, n_tokens ]
@@ -1122,7 +1118,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+ggml_tensor * llm_build_qwen_moe::build_layer_attn_linear(
         llm_graph_input_rs * inp,
         ggml_tensor *        cur,
         int                  il) {
@@ -1133,7 +1129,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t head_k_dim   = hparams.ssm_d_state;
     const int64_t num_k_heads  = hparams.ssm_n_group;
     const int64_t num_v_heads  = hparams.ssm_dt_rank;
-    const int64_t head_v_dim   = hparams.ssm_d_state;
+    const int64_t head_v_dim   = arch == LLM_ARCH_QWEN4EXP ? head_k_dim : d_inner / num_v_heads;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
     GGML_ASSERT(n_seqs != 0);
@@ -1219,7 +1215,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
                 }, 1, nullptr);
         conv_qkv_mix->op_params[GGML_MOE_PIPELINE_PARAM] = GGML_QWEN4_CONV;
     } else {
-        auto * input = build_conv_state_at(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
+        auto * input = arch == LLM_ARCH_QWEN4EXP
+                ? build_conv_state_at(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il)
+                : build_conv_state(inp, conv_states_all, qkv_mixed, conv_kernel_size, conv_channels, il);
         auto * raw = ggml_ssm_conv(ctx0, input, conv_kernel);
         cb(raw, "conv_output_raw", il);
         conv_qkv_mix = ggml_silu(ctx0, raw);
@@ -1253,8 +1251,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     const float eps_norm = hparams.f_norm_rms_eps;
 
-    q_conv = ggml_l2_norm(ctx0, q_conv, eps_norm);
-    k_conv = ggml_l2_norm(ctx0, k_conv, eps_norm);
+    const auto normalize = arch == LLM_ARCH_QWEN4EXP ? ggml_l2_norm : build_gdn_l2_norm;
+    q_conv = normalize(ctx0, q_conv, eps_norm);
+    k_conv = normalize(ctx0, k_conv, eps_norm);
 
     // repeat to match shapes when head keys != value keys; unneeded with the fused GDN
     if (num_k_heads != num_v_heads && (!cparams.fused_gdn_ar || !cparams.fused_gdn_ch)) {
@@ -1342,7 +1341,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     return cur;
 }
 
-ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il) {
+ggml_tensor * llm_build_qwen_moe::build_layer_ffn(ggml_tensor * cur, const int il) {
     return build_qwen_moe_ffn(cur, model.layers[il], il);
 }
 
@@ -1441,7 +1440,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
 
 // Read a conv history out of its own recurrent row and write the new tail back.
 // The shared build_conv_state cannot do this: qwen4exp has two such rows per layer.
-ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
+ggml_tensor * llm_build_qwen_moe::build_conv_state_at(
         llm_graph_input_rs * inp,
         ggml_tensor *        conv_states_all,
         ggml_tensor *        x,

@@ -17,13 +17,23 @@ localhost server.
 | GGUF architecture | Models | Model-specific graph |
 |---|---|---|
 | `qwen4exp` | Qwen4-35B-A3B, Qwen 3.8 Flash Next | Hybrid attention, hyper-connections, sparse-attention indexer and optional PLE |
-| `qwen35moe` | Legacy Qwen profiles | Hybrid attention with standard residual connections and RMS normalization |
+| `qwen35moe` | MiniCPM-o 5.5, Qwen3.6-35B-A3B | Hybrid attention with standard residual connections and RMS normalization |
 | `inkling2_loop` | Inkling 2 Mini | Block attention residuals, relative-position attention, short convolutions and a three-pass loop |
 | `nemochonk` | Mistral 5 Nano Preview | Gated DeltaProduct, sparse multi-query attention, static hyper-connections and latent MoE |
+| `hy_v4_flash` | HY4.1 Flash | Gated multi-head latent attention (MLA), pooled sparse and sliding-window attention, four residual streams, Engram and latent MoE |
 
 These architectures share expert loading, prefill banks and adaptive phase changes.
 The NemoChonk graph adapts [llama.cpp #35028](https://github.com/ggml-org/llama.cpp/pull/35028)
 to MoEShift's hybrid indexer cache and SSD expert loader.
+
+The [HY Flash text graph](../src/models/hy-v4-flash.cpp) adapts
+[llama.cpp #32960](https://github.com/ggml-org/llama.cpp/pull/32960).
+On the 12 sparse layers, each KV cell holds the MLA key and two indexer
+projections. The indexer scores groups of four tokens and keeps up to
+511 previous groups plus the visible part of the current group.
+The other 30 layers use a 512-token sliding window. Engram uses the current
+and previous two token IDs to read BF16 rows on SSD at layers 1, 11, 21 and 31.
+Saving those IDs with the cache preserves history across prompt restores.
 
 Qwen4 skips its appended prediction block by default.
 Inkling uses 48 successive layer visits over 24 physical blocks. The repeated
@@ -34,8 +44,8 @@ NVFP4 kernels adapt the upstream implementation for the bundled ggml backend.
 [Inkling 2 model](https://github.com/ggml-org/llama.cpp/pull/32217) ·
 [Looped layers](https://github.com/ggml-org/llama.cpp/pull/32694) ·
 [NVFP4 on Metal](https://github.com/ggml-org/llama.cpp/pull/20060)
-Tested quantizations and measurements are listed in the [README](../README.md#tests-and-benchmarks);
-other models using these architecture names have not been validated.
+See [verified quantizations](supported-architectures.md) and
+[benchmark results](../README.md#tests-and-benchmarks).
 
 ## 1. Foundations and design boundaries
 
@@ -164,6 +174,12 @@ from replacement while it is needed.
 Metal separates selected experts into resident and missing work during
 single-token decode and supported Qwen4 verification batches.
 
+HY Flash selects 16 of 512 experts after attention. The router sees the
+full 3,072-channel input. A projection reduces it to 1,536 channels for the
+routed experts. Metal overlaps the shared FFN and resident experts with
+demand reads, then combines both phases in router order. Only routed
+experts clamp the gate before SiLU and the up projection to the layer limit.
+
 NemoChonk uses the shared two-phase path for its ten selected experts.
 The single-token router reads the incoming streams before attention.
 Metal publishes nine-bit expert IDs and can run attention, the shared
@@ -268,9 +284,10 @@ output and the updated state.
 Prefill processes prompt microbatches using a shared expert bank. Decode uses
 smaller expert windows to limit the memory required for token generation.
 
-Qwen4 uses 256 prefill slots, Flash Next and NemoChonk use 512 and Inkling uses 128.
-Decode retains zero shared slots. Each layer or loop visit budgets 15 base
-slots plus 6 extra slots for Qwen4, Inkling and NemoChonk, or 24 for Flash Next.
+Qwen4 uses 256 prefill slots, Flash Next, HY Flash and NemoChonk use 512,
+and Inkling uses 128. Decode retains zero shared slots. HY Flash budgets
+19 base and 6 protected slots per routed layer. Each other layer or loop visit
+budgets 15 base slots plus 6 extra for Qwen4, Inkling and NemoChonk, or 24 for Flash Next.
 Packed Qwen4 uses 11 recent and 10 protected slots with the default settings.
 
 Inkling combines the 21-slot budgets of repeated visits into one 63-slot

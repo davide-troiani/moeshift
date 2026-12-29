@@ -10836,6 +10836,7 @@ kernel void kernel_qwen4_panels(
 }
 
 typedef decltype(kernel_qwen4_panels<block_q8_0, 2, dequantize_q8_0>) qwen4_panels_t;
+template [[host_name("kernel_qwen4_panels_q1_0")]]   kernel qwen4_panels_t kernel_qwen4_panels<block_q1_0, 8, dequantize_q1_0>;
 template [[host_name("kernel_qwen4_panels_q8_0")]]   kernel qwen4_panels_t kernel_qwen4_panels<block_q8_0, 2, dequantize_q8_0>;
 template [[host_name("kernel_qwen4_panels_q4_K")]]   kernel qwen4_panels_t kernel_qwen4_panels<block_q4_K, QK_NL, dequantize_q4_K>;
 template [[host_name("kernel_qwen4_panels_q5_K")]]   kernel qwen4_panels_t kernel_qwen4_panels<block_q5_K, QK_NL, dequantize_q5_K>;
@@ -11215,6 +11216,8 @@ template [[host_name("kernel_mul_mv_id_iq3_s_f32_down8")]] kernel kernel_mul_mv_
 template [[host_name("kernel_mul_mv_id_iq3_s_f32_wide")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl<8, ggml_metal_kargs_mul_mv, true>>>;
 template [[host_name("kernel_mul_mv_id_iq3_xxs_f32_wide")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_xxs_f32_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_iq2_s_f32_wide")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_s_f32_impl<8>>>;
+template [[host_name("kernel_mul_mv_id_iq2_xxs_f32_wide")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xxs_f32_impl<8>>>;
+template [[host_name("kernel_mul_mv_id_iq2_xs_f32_wide")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq2_xs_f32_impl<8>>>;
 template [[host_name("kernel_mul_mv_id_iq3_s_f32_down")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl<4, ggml_metal_kargs_mul_mv, true, true>>>;
 template [[host_name("kernel_mul_mv_id_iq3_s_f32_qwen4")]] kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl<4, ggml_metal_kargs_mul_mv, true>>>;
 template [[host_name("kernel_mul_mv_id_iq3_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq3_s_f32_impl  <N_R0_IQ3_S>>>;
@@ -11593,6 +11596,70 @@ typedef decltype(kernel_nemo_write<float>) nemo_write_f32_t;
 template [[host_name("kernel_nemo_write")]]     kernel nemo_write_t kernel_nemo_write<half>;
 template [[host_name("kernel_nemo_write_f32")]] kernel nemo_write_f32_t kernel_nemo_write<float>;
 
+kernel void kernel_hy_swiglu(
+        device float4 * dst, device const float4 * gate, device const float4 * up,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    const uint i = pos.y*size.x + pos.x;
+    const float4 g = min(gate[i], 10.0f);
+    dst[i] = (g / (1.0f + exp(-g))) * clamp(up[i], -10.0f, 10.0f);
+}
+
+kernel void kernel_hy_gate(
+        device float4 * dst, device const float4 * gate, device const float4 * values,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    const uint i = pos.y*size.x + pos.x;
+    const uint row = pos.x/64*size.y + pos.y;
+    dst[i] = values[row*64 + pos.x%64] * (1.0f / (1.0f + exp(-gate[i])));
+}
+
+kernel void kernel_hy_read(
+        device float4 * dst, device const float4 * streams, device const float4 * gates,
+        uint2 pos [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    float4 mixed = 0;
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        mixed += streams[(4*pos.y+j)*768 + pos.x] * gates[pos.y][j];
+    }
+    dst[pos.y*768 + pos.x] = mixed;
+}
+
+kernel void kernel_hy_write(
+        device float4 * dst, device const float4 * streams, device const float4 * gates,
+        device const float4 * update, uint2 pos [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    const float4 u = update[pos.y*768 + pos.x];
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        const uint i = (4*pos.y+j)*768 + pos.x;
+        dst[i] = streams[i] + u * gates[pos.y][j];
+    }
+}
+
+// Each lane pools one channel of four consecutive value/gate pairs.
+kernel void kernel_hy_pool4(
+        device float * dst, device const float * rows, device const float * bias,
+        uint group [[threadgroup_position_in_grid]], ushort c [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    rows += group*4*256 + c;
+    float4 logits, v;
+    FOR_UNROLL (ushort j = 0; j < 4; ++j) {
+        logits[j] = rows[256*j + 128] + bias[128*j + c];
+        v[j] = rows[256*j];
+    }
+    const float4 p = exp(logits - max(max(logits.x, logits.y), max(logits.z, logits.w)));
+    dst[group*128 + c] = sum((p * (1.0f/sum(p))) * v);
+}
+
+kernel void kernel_hy_index16(
+        device float4 * dst, device const float4 * scores, device const float * weights, device const float4 * mask,
+        uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
+    #pragma clang fp contract(off) reassociate(off)
+    const uint i = pos.y*size.x + pos.x;
+    const uint n = size.y*size.x;
+    float4 sum = 0;
+    FOR_UNROLL (ushort h = 0; h < 16; ++h) sum += max(scores[i + n*h], 0.0f)*weights[pos.y*16 + h];
+    dst[i] = sum + mask[i];
+}
+
 kernel void kernel_nemo_index4(
         device float4 * dst, device const float4 * scores, device const float4 * weights, device const half4 * mask,
         uint2 pos [[thread_position_in_grid]], uint2 size [[threads_per_grid]]) {
@@ -11608,6 +11675,108 @@ kernel void kernel_nemo_relu_sqr(device float4 * data, uint2 pos [[thread_positi
                                 uint2 size [[threads_per_grid]]) {
     const uint i = pos.y*size.x + pos.x;
     data[i] = nemo_activation(data[i]);
+}
+
+// HY shares one latent KV across all heads. Process 16 heads of one token
+// together, retaining the 64-key softmax steps and the final attention sink.
+kernel void kernel_hy_mla(
+        constant ggml_metal_kargs_flash_attn_ext & args,
+        device const char * q, device const half * k, device const half * v,
+        device const char * mask, device const float * sinks, device float * out,
+        uint2 group [[threadgroup_position_in_grid]],
+        ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup half query[16*576];
+    threadgroup float scores[16*64];
+    threadgroup float scales[16*8];
+    const uint t = group.x, h = group.y*16;
+    device const half2 * bias = (device const half2 *)(mask + t*args.nb31);
+    simdgroup_float8x8 acc[2][8];
+    float m[2] = {-FLT_MAX/2, -FLT_MAX/2}, norm[2] = {0, 0};
+    FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+        const ushort r = j*8+sg;
+        device const float4 * src = (device const float4 *)(q + t*args.nb01 + (h+r)*args.nb02);
+        for (ushort c = lane; c < 144; c += 32) ((threadgroup half4 *)query)[r*144+c] = half4(src[c]);
+        FOR_UNROLL (ushort c = 0; c < 8; ++c) acc[j][c] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b = 0; b < args.ne11/64; ++b) {
+        const half2 add = bias[b*32+lane];
+        const uint bits = simd_or(any(as_type<ushort2>(add) != ushort2(0xfc00)) ? 1u << (lane/4) : 0u);
+        if (!bits) continue;
+        if (bits & (1u << sg)) {
+            simdgroup_float8x8 dot[2];
+            FOR_UNROLL (ushort j = 0; j < 2; ++j) dot[j] = make_filled_simdgroup_matrix<float, 8>(0.f);
+            #pragma unroll 36
+            for (ushort c = 0; c < 576; c += 8) {
+                simdgroup_half8x8 key;
+                simdgroup_load(key, k + (b*64 + sg*8)*args.ns10 + c, args.ns10, 0, true);
+                FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+                    simdgroup_half8x8 x;
+                    simdgroup_load(x, query + j*8*576 + c, 576);
+                    simdgroup_multiply_accumulate(dot[j], x, key, dot[j]);
+                }
+            }
+            FOR_UNROLL (ushort j = 0; j < 2; ++j) simdgroup_store(dot[j], scores + j*8*64 + sg*8, 64);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+            const ushort r = j*8+sg;
+            threadgroup float2 & pair = ((threadgroup float2 *)scores)[r*32+lane];
+            const float prev = m[j];
+            const float2 s = (bits & (1u << (lane/4))) ? pair*args.scale + float2(add) : float2(-INFINITY);
+            m[j] = simd_max(max(prev, max(s.x,s.y)));
+            const float scale = exp(prev-m[j]);
+            const float2 p = exp(s-m[j]);
+            norm[j] = norm[j]*scale + simd_sum(p.x+p.y);
+            pair = p;
+            if (lane < 8) scales[r*8+lane] = scale;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+            simdgroup_float8x8 scale;
+            simdgroup_load(scale, scales + j*64, 8);
+            FOR_UNROLL (ushort c = 0; c < 8; ++c) {
+                acc[j][c].thread_elements()[0] *= scale.thread_elements()[0];
+                acc[j][c].thread_elements()[1] *= scale.thread_elements()[1];
+            }
+        }
+        for (uint visible = bits; visible; visible &= visible-1) {
+            const uint i = ctz(visible)*8;
+            simdgroup_float8x8 p[2];
+            FOR_UNROLL (ushort j = 0; j < 2; ++j) simdgroup_load(p[j], scores+j*8*64+i, 64);
+            FOR_UNROLL (ushort c = 0; c < 8; ++c) {
+                simdgroup_half8x8 value;
+                simdgroup_load(value, v + (b*64+i)*args.ns20 + sg*64+c*8, args.ns20);
+                FOR_UNROLL (ushort j = 0; j < 2; ++j) simdgroup_multiply_accumulate(acc[j][c], p[j], value, acc[j][c]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+        const ushort r = j*8+sg;
+        const float sink = lane == 0 ? sinks[h+r] : -FLT_MAX/2;
+        const float peak = simd_max(max(m[j], sink));
+        const float scale = exp(m[j]-peak);
+        norm[j] = norm[j]*scale + simd_sum(exp(sink-peak));
+        if (lane < 8) {
+            scales[r*8+lane] = scale;
+            scores[r*8+lane] = norm[j] == 0 ? 0 : 1.0f/norm[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    FOR_UNROLL (ushort j = 0; j < 2; ++j) {
+        simdgroup_float8x8 scale, inv;
+        simdgroup_load(scale, scales + j*64, 8);
+        simdgroup_load(inv, scores + j*64, 8);
+        FOR_UNROLL (ushort c = 0; c < 8; ++c) {
+            FOR_UNROLL (ushort i = 0; i < 2; ++i) {
+                #pragma clang fp reassociate(off)
+                acc[j][c].thread_elements()[i] *= scale.thread_elements()[i];
+                acc[j][c].thread_elements()[i] *= inv.thread_elements()[i];
+            }
+            simdgroup_store(acc[j][c], out + (t*args.ne02+h+j*8)*512 + sg*64+c*8, 512);
+        }
+    }
 }
 
 // In a long QSA prompt the eight query heads of a KV head have the
@@ -12101,9 +12270,11 @@ kernel void kernel_moe_merge(
 
 typedef decltype(kernel_moe_sum<8, 512>) moe_sum_t;
 template [[host_name("kernel_qwen4_moe8")]] kernel moe_sum_t kernel_moe_sum<8, 512>;
+template [[host_name("kernel_hy_moe16")]]   kernel moe_sum_t kernel_moe_sum<16, 384>;
 template [[host_name("kernel_nemo_moe10")]] kernel moe_sum_t kernel_moe_sum<10, 192>;
 typedef decltype(kernel_moe_merge<8, 512>) moe_merge_t;
 template [[host_name("kernel_qwen4_merge8")]] kernel moe_merge_t kernel_moe_merge<8, 512>;
+template [[host_name("kernel_hy_merge16")]]   kernel moe_merge_t kernel_moe_merge<16, 384>;
 template [[host_name("kernel_nemo_merge10")]] kernel moe_merge_t kernel_moe_merge<10, 192>;
 
 // The injection weights can be the last four rows of a wider projection.

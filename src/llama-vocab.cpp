@@ -2258,7 +2258,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_HUNYUAN;
                 clean_spaces = false;
             } else if (
-                tokenizer_pre == "hunyuan-dense") {
+                tokenizer_pre == "hunyuan-dense" || tokenizer_pre == "hy_v4") {
                 pre_type = LLAMA_VOCAB_PRE_TYPE_HUNYUAN_DENSE;
                 clean_spaces = false;
             } else if (
@@ -2699,6 +2699,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
                     || t.first == "<|call|>"   // o200k_harmony
                     || t.first == "<|flush|>"  // solar-open
                     || (ml.get_arch() == LLM_ARCH_INKLING2_LOOP && t.first == "<|content_model_end_sampling|>")
+                    || (ml.get_arch() == LLM_ARCH_HY_V4_FLASH && t.first == "<｜hy_end:opensource｜>")
                     || t.first == "<|calls|>"  // solar-open
                     || t.first == "<end_of_turn>"
                     || t.first == "<|endoftext|>"

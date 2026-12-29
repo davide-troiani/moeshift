@@ -170,7 +170,7 @@ int main(int argc, char ** argv) {
         params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
     }
     const bool streaming_experts = !params.moe_experts.empty();
-    bool packed_qwen4 = false;
+    bool short_keepalive = false;
 #ifdef LLAMA_LES_METAL_KEEPALIVE
     std::unique_ptr<gpu_keepalive> keepalive;
 #endif
@@ -181,22 +181,34 @@ int main(int argc, char ** argv) {
         const auto key = metadata ? gguf_find_key(metadata.get(), "general.architecture") : -1;
         const auto arch = key >= 0 && gguf_get_kv_type(metadata.get(), key) == GGUF_TYPE_STRING
             ? llm_arch_from_string(gguf_get_val_str(metadata.get(), key)) : LLM_ARCH_UNKNOWN;
-        if (streaming_experts && arch == LLM_ARCH_QWEN4EXP &&
+        const char * protected_slots = std::getenv("LLAMA_MOE_PROTECTED_SLOTS");
+        const char * window = std::getenv("LLAMA_MOE_DECODE_WINDOW");
+        if (streaming_experts && protected_slots && std::string(protected_slots) != "0" && window &&
+                std::string(window) != (arch == LLM_ARCH_HY_V4_FLASH ? "16" : "12")) {
+            std::cerr << "moeshift: protected cache requires decode window "
+                      << (arch == LLM_ARCH_HY_V4_FLASH ? 16 : 12) << " for " << llm_arch_name(arch) << "\n";
+            return 1;
+        }
+        if (streaming_experts && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_QWEN35MOE) &&
                 params.les_prefill_bank == 256 && params.les_decode_bank == 0) {
             const auto matches = [&](const char * name, uint32_t expected) {
                 const auto idx = gguf_find_key(metadata.get(), name);
                 return idx >= 0 && gguf_get_kv_type(metadata.get(), idx) == GGUF_TYPE_UINT32 &&
                     gguf_get_val_u32(metadata.get(), idx) == expected;
             };
-            if (matches("general.file_type", LLAMA_FTYPE_MOSTLY_IQ3_XXS) &&
+            if (arch == LLM_ARCH_QWEN4EXP && matches("general.file_type", LLAMA_FTYPE_MOSTLY_IQ3_XXS) &&
                     matches("qwen4exp.embedding_length", 2048) && matches("qwen4exp.expert_count", 256) &&
                     matches("qwen4exp.expert_used_count", 8) && matches("qwen4exp.block_count", 41) &&
                     matches("qwen4exp.nextn_predict_layers", 1)) {
-                packed_qwen4 = true;
-            }
-            if (use_mtp && packed_qwen4) {
-                params.speculative.draft.n_max = 2;
-                std::cerr << "moeshift: Qwen4 IQ3_XXS draft-mtp n_max=2 (explicit)\n";
+                short_keepalive = !use_mtp;
+                if (use_mtp) {
+                    params.speculative.draft.n_max = 2;
+                    std::cerr << "moeshift: Qwen4 IQ3_XXS draft-mtp n_max=2 (explicit)\n";
+                }
+            } else if (arch == LLM_ARCH_QWEN35MOE && matches("general.file_type", LLAMA_FTYPE_MOSTLY_Q8_0) &&
+                    matches("qwen35moe.embedding_length", 2048) && matches("qwen35moe.expert_count", 256) &&
+                    matches("qwen35moe.expert_used_count", 8) && matches("qwen35moe.block_count", 40)) {
+                short_keepalive = true;
             }
         }
         if (use_mtp && arch != LLM_ARCH_QWEN4EXP) {
@@ -204,7 +216,7 @@ int main(int argc, char ** argv) {
             return 1;
         }
         if (streaming_experts && !llm_arch_supports_les(arch)) {
-            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe, inkling2_loop or nemochonk GGUF model\n";
+            std::cerr << "moeshift: moe-experts requires a qwen4exp, qwen35moe, inkling2_loop, nemochonk or hy_v4_flash GGUF model\n";
             return 1;
         }
     }
@@ -227,8 +239,8 @@ int main(int argc, char ** argv) {
                       << " shared-bank=" << params.les_prefill_bank << " -> " << params.les_decode_bank << "\n";
         }
 #ifdef LLAMA_LES_METAL_KEEPALIVE
-        // Shorter bursts leave room for the single-row Qwen4 decode work.
-        keepalive = std::make_unique<gpu_keepalive>(packed_qwen4 && !use_mtp ? 50000 : 500000);
+        // Shorter bursts leave room for the single-row Qwen decode work.
+        keepalive = std::make_unique<gpu_keepalive>(short_keepalive ? 50000 : 500000);
         if (!keepalive->ready) return 1;
 #endif
     }

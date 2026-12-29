@@ -49,7 +49,7 @@ int main(int argc, char ** argv) {
         baseline.bytes.push_back(uint8_t(byte));
     }
     check(baseline.bytes.size() == 316);
-    for (auto arch : {LLM_ARCH_QWEN2VL, LLM_ARCH_QWEN3VL, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP}) {
+    for (auto arch : {LLM_ARCH_QWEN2VL, LLM_ARCH_QWEN3VL, LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP, LLM_ARCH_HY_V4_FLASH}) {
         std::unique_ptr<llama_model> model(llama_model_create(arch, llama_model_default_params()));
         auto & hp = model->hparams;
         hp = llama_hparams{};
@@ -60,8 +60,13 @@ int main(int argc, char ** argv) {
         hp.n_embd_head_k_full = hp.n_embd_head_v_full = 32;
         hp.rope_type = LLAMA_ROPE_TYPE_IMROPE;
         state_io expected = baseline;
-        if (arch == LLM_ARCH_QWEN4EXP) {
-            // Preserve the existing Qwen4Exp token,x,y record, including PLE token history.
+        const bool engram = arch == LLM_ARCH_HY_V4_FLASH;
+        if (engram) {
+            hp.rope_type = LLAMA_ROPE_TYPE_NORM;
+            std::memset(expected.bytes.data() + 16, 0, 8); // No spatial coordinates for text.
+        }
+        if (arch == LLM_ARCH_QWEN4EXP || engram) {
+            // Both per-layer embedding tables need the token history after restoring a prefix.
             hp.ple_n_heads = 1;
             const llama_token tok = 42;
             const auto * data = reinterpret_cast<const uint8_t *>(&tok);
@@ -75,13 +80,13 @@ int main(int argc, char ** argv) {
             check(input.offset == input.bytes.size());
             const auto & cells = cache.get_cells(destination == -1 ? 0 : destination);
             check(cells.pos_get(0) == 5);
-            check(cells.ext_get(0).x == 7 && cells.ext_get(0).y == 11);
-            if (arch == LLM_ARCH_QWEN4EXP) check(cells.ext_get(0).tok == 42);
+            check(cells.ext_get(0).x == (engram ? 0 : 7) && cells.ext_get(0).y == (engram ? 0 : 11));
+            if (hp.ple_n_heads) check(cells.ext_get(0).tok == 42);
             state_io output;
             cache.state_write(output, destination, 0);
             auto wanted = expected.bytes;
             if (destination != -1) {
-                const size_t seq_offset = arch == LLM_ARCH_QWEN4EXP ? 28 : 24;
+                const size_t seq_offset = hp.ple_n_heads ? 28 : 24;
                 std::memcpy(wanted.data() + seq_offset, &destination, sizeof(destination));
             }
             check(output.bytes == wanted);

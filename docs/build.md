@@ -67,16 +67,17 @@ To check CPU-only builds on Apple Silicon, use a separate build directory with
 `-DGGML_METAL=OFF`. SSD expert streaming continues to require Metal.
 
 The onboarding and synthetic inference checks require the gguf-py Python dependencies. The
-inference check creates temporary synthetic dense Llama, Qwen3 MoE and Mamba
-GGUFs, checks chat/completions with CPU and requested GPU offload, and removes
-the files when done. Pass a reference `llama-completion` executable as a second
-argument to compare deterministic output against upstream. Synthetic checks
+inference check creates temporary synthetic dense Llama, Qwen3 MoE, Mamba and
+HY Flash GGUFs (including a small Engram companion). It checks chat and
+completions with CPU and requested GPU offload and removes the files when done.
+Pass a reference `llama-completion` executable as a second argument to compare
+Llama, Qwen3 MoE and Mamba output against upstream. Synthetic checks
 verify execution, not trained-model quality or performance.
 
 `tests/test-kv-state-compat.hex` contains one baseline M-RoPE cell (position 5,
 spatial x=7/y=11, sequence 0) and F32 K/V rows. It was accepted and reproduced
 byte-for-byte by upstream `96bbf61`; the regression test covers whole-context
-and single-sequence restores and the existing Qwen4Exp extended layout.
+and single-sequence restores and the extended token layout for Qwen4Exp and HY Flash.
 
 
 ## Application version and release checks

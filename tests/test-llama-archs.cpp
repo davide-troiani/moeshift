@@ -364,6 +364,7 @@ static std::vector<float> get_logits(
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
+        case LLM_ARCH_HY_V4_FLASH:
         case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_LLAMA4:
         case LLM_ARCH_GROK:
@@ -429,6 +430,9 @@ static bool moe_implemented(const llm_arch arch) {
 static bool arch_supported(const llm_arch arch) {
     if (arch == LLM_ARCH_CLIP || arch == LLM_ARCH_GPTJ || arch == LLM_ARCH_UNKNOWN) {
         return false; // These models don't have usable implementations.
+    }
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        return false; // Requires a separate Engram file, covered by test-moeshift-inference.py.
     }
     if (arch == LLM_ARCH_CHAMELEON) {
         return false; // Only half-implemented and to be removed in the future.

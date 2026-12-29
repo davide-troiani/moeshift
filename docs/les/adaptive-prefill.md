@@ -11,25 +11,57 @@ Edit the model configuration in `~/.config/moeshift/config.json`:
 | Setting | Default | Effect |
 |---|---:|---|
 | `args.prefill-max-tokens` | `3072` | Maximum logical batch and physical microbatch size. Smaller batches reduce peak working memory. |
-| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 / Flash Next and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
-| `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 reuses the allocation for decode windows. |
+| `args.moe-prefill-bank` | `256` / `512` / `128` | Shared prefill slots for Qwen4 and MiniCPM-o / Flash Next, HY Flash and NemoChonk / Inkling. A larger bank can reduce SSD reads, using more memory. |
+| `args.moe-decode-bank` | `0` | Shared expert slots retained during decode. Must be smaller than the prefill bank. Packed Qwen4 and MiniCPM-o reuse the allocation for decode windows. |
 | `env.LLAMA_MOE_PREFILL_PIPELINE` | `1` | Overlap prefill expert reads with computation. |
 
 The three `args` entries also accept CLI overrides with the corresponding
 `--` names. Runtime tuning is read from JSON, not inherited shell exports.
-The presets use window 12 and prefetch depth 3. See
+The examples use window 12 (16 for HY Flash) and prefetch depth 3. See
 [protected decode cache](protected-decode-cache.md) for per-model slot counts.
 
 ## Execution and phase transitions
 
 The server fills each batch with available prompt tokens up to the configured
-limit. With SSD streaming, Inkling, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
+limit. With SSD streaming, HY Flash, Inkling, MiniCPM-o 5.5, NemoChonk and Qwen4-35B-A3B skip checkpoint splits
 when the request sets `cache_prompt` to `false`. This avoids rereading experts
 for short batches at the user boundary and the end of the prompt. Different
 batch boundaries can change numerical rounding and the generated text, even
 at temperature zero. Requests with prompt caching keep the configured
 checkpoints. The shared prefill bank covers 256 experts
-for Qwen4, 512 for Flash Next and NemoChonk, and 128 for Inkling 2 Mini.
+for Qwen4 and MiniCPM-o, 512 for Flash Next, HY Flash and NemoChonk, and 128 for Inkling 2 Mini.
+
+[MiniCPM-o 5.5 Q8_0](../../configs/minicpm-o-5.5-q8.json) alternates two
+816 MiB buffers. From 1,024 tokens, the first read overlaps attention and
+subsequent reads overlap computation on the previous layer. On M4 Pro,
+Metal and SME can split Q8_0 projections up to 8,192 tokens. The model
+shares Qwen4's fused convolution, recurrent update, grouped attention and
+eight-expert reduction. It retains the Qwen3.5 normalization, SiLU gate
+and dense causal mask. Decode reuses the allocation for per-layer windows.
+
+[HY4.1 Flash IQ2_XXS](../../configs/hy4.1-flash.json) uses one 1,215 MiB
+buffer for its 41 packed layers. For batches of at least 1,024 tokens the
+first read overlaps the dense layer. After each routed FFN, a scalar
+dependency lets the SSD reader reuse the buffer during the next attention
+layer. The next router waits for the read to finish before publishing IDs.
+Shorter batches load only the selected experts.
+
+On M4 Pro with shared storage and 512-bit SME, batches of 1,024–8,192
+tokens can split the large attention projections and all three routed
+projections between Metal and the CPU. SME handles complete 32-row tiles
+from up to 64 busy experts. Metal handles the rest, including partial tiles.
+Both use the same half inputs and FP32 accumulation order. The single expert
+buffer leaves room for the temporary panels, which are released at decode.
+
+In the F16 latent cache path, Metal groups 16 query heads for prefill batches
+of at least 256 tokens. They share the same visible keys. The kernel skips
+fully masked groups of eight keys and retains the 64-key softmax steps and
+per-head sinks. Metal also applies the attention gate while reordering V,
+mixes the four residual streams, and pools four indexer keys per group.
+Pooling also runs during decode. For a multiple of 256 key groups, Metal
+combines the 16 indexer score planes and the causal group mask in one pass.
+The router still selects 16 experts per token. Metal clamps SwiGLU in place
+and combines their outputs in router order.
 
 NemoChonk Nano sizes each of its two prefill buffers for the largest of the
 28 routed layers. Each buffer holds 1,632 MiB for MXFP4_MOE or 1,320 MiB
